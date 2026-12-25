@@ -76,21 +76,47 @@ Want the exact side-by-side layout (**Claude Code** in the left Explorer sidebar
 
 ---
 
-## How to Use (Works in Any Project)
+## Commands Reference (Works in Any Project)
 
-### On-Demand Triggers
-| Agent | Trigger | Example |
-| --- | --- | --- |
-| **Claude Code** | `/bridge ...` | `/bridge listen implementer` · `/bridge orchestrate <goal>` · `/bridge stop` |
-| **Codex** | `$bridge ...` | `$bridge listen reviewer` · `$bridge orchestrate <goal>` · `$bridge stop` |
-| **Gemini / Antigravity** | Natural language (`bridge`) | *"Use the bridge to orchestrate `<goal>` with Claude implementing and Codex reviewing."* |
+### Chat Commands (Shortcuts — Plain English Also Works)
+
+| Action | **Claude Code** | **Codex** | **Gemini / Antigravity** |
+| --- | --- | --- | --- |
+| **Enter live worker loop** | `/bridge listen` *(or `/bridge listen implementer`)* | `$bridge listen` *(or `$bridge listen reviewer`)* | *"Listen on the bridge as `<role>`"* |
+| **Lead & orchestrate peers** | `/bridge orchestrate <goal>` | `$bridge orchestrate <goal>` | *"Use the bridge to orchestrate `<goal>` with Claude and Codex"* |
+| **Send a direct / broadcast message** | `/bridge ask <gemini\|codex\|all> <message>` | `$bridge ask <claude\|gemini\|all> <message>` | *"Ask Claude/Codex via the bridge to `<message>`"* |
+| **Check online peers, inbox & tasks** | `/bridge status` | `$bridge status` | *"Check bridge status"* |
+| **Stop session & halt all listeners** | `/bridge stop` | `$bridge stop` | *"Stop the bridge"* *(or click **Stop Session** in the tab)* |
+
+> **How live multi-agent sessions work:** Everything runs visibly inside your actual open Claude Code, Codex, and Gemini chat panels (no hidden background sessions). Because an MCP server cannot wake an idle chat box on its own, put the worker panel(s) into `listen` mode **once** at the start of a team session (e.g. `/bridge listen` in Claude and `$bridge listen` in Codex). After that, only talk to your orchestrator panel — the workers automatically pick up tasks, edit files, and bounce replies back and forth until you click **Stop Session** in the **Agent Bridge** editor tab.
 
 ### Example: Live 3-Agent Orchestration Loop
 1. **In Claude Code**: `/bridge listen implementer`
 2. **In Codex**: `$bridge listen reviewer`
 3. **In Gemini**: *"Use the bridge to plan `<feature>`, save the architecture to `shared_memory`, delegate implementation to `claude`, delegate tests & review (with `depends_on`) to `codex`, wait for both via `wait_for_work`, and summarize the results."*
 
-The **Agent Bridge** tab pops open right beside your files as soon as the session starts. Click **Stop Session** (or run `/bridge stop` / `$bridge stop`) to end collaboration and immediately halt any listening agents.
+The **Agent Bridge** tab pops open right beside your files automatically. Click **Stop Session** (or run `/bridge stop` / `$bridge stop`) when finished to immediately halt any listening agents and release locks.
+
+### IDE Command Palette Commands (`Ctrl+Shift+P` / `Cmd+Shift+P`)
+- `Agent Bridge: Open Live Dashboard` — Open or focus the live **Agent Bridge** editor tab manually.
+- `Agent Bridge: Open Terminal Monitor in Editor Tab` — Open `watch.mjs` directly inside an editor-area terminal tab.
+- `Agent Bridge: Stop Active Session` — End the active session, release file locks, and wake/halt listening peers.
+- `Agent Bridge: Clear Channel` — Clear messages, tasks, and shared memory in the default channel.
+
+### CLI & Setup Commands
+```bash
+npm run setup                                       # Auto-detect & configure all installed agents + IDE extension
+node --no-warnings setup.mjs --agents claude,gemini # Configure specific agents only
+node --no-warnings setup.mjs --all                  # Configure all 3 agents even if config dirs don't exist yet
+node --no-warnings setup.mjs --skip-extension       # Configure MCP/rules/skills only (skip IDE extension)
+node --no-warnings setup.mjs --dry-run              # Preview changes without modifying any files
+npm run uninstall                                   # Cleanly remove all global configs, skills, rules, and extension
+node --no-warnings watch.mjs                        # Standalone live terminal dashboard (add --once for snapshot)
+node --no-warnings ctl.mjs start "My goal"          # Start a bridge session from CLI
+node --no-warnings ctl.mjs status                   # Print current bridge snapshot JSON
+node --no-warnings ctl.mjs stop                     # Stop active bridge session & halt listeners
+node --no-warnings ctl.mjs clear                    # Clear default channel messages, tasks, and memory
+```
 
 ---
 
