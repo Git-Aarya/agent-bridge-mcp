@@ -50,12 +50,29 @@ Then **reload your IDE window** (`Ctrl+Shift+P` / `Cmd+Shift+P` → **Developer:
   - **Codex**: `~/.codex/config.toml` (`tool_timeout_sec = 360`)
 - Appends a fenced (`<!-- agent-bridge:start -->`) dormant-by-default rule without overwriting your existing `GEMINI.md`, `CLAUDE.md`, or `AGENTS.md`.
 - Installs global on-demand skills/commands: `/bridge` (Claude Code), `$bridge` (Codex), and `bridge` (Antigravity).
-- Installs the zero-dependency `agent-bridge-dashboard` extension into `~/.antigravity/extensions`, `~/.vscode/extensions`, and/or `~/.cursor/extensions` (whichever exist) and writes `~/.agent-bridge.json`.
+- Installs the zero-dependency `agent-bridge-dashboard` extension into `~/.antigravity-ide/extensions`, `~/.antigravity/extensions`, `~/.vscode/extensions`, and/or `~/.cursor/extensions` (whichever exist) and writes `~/.agent-bridge.json`.
 
 To cleanly remove everything later:
 ```bash
 npm run uninstall
 ```
+
+---
+
+## Optional: 3-Agent Cockpit IDE Layout
+
+Want the exact side-by-side layout (**Claude Code** in the left Explorer sidebar, **Code + auto-opening Agent Bridge tab** in the center, **Codex** in the centered bottom panel, and **Gemini / Antigravity** in the right sidebar)?
+
+```text
+┌───────────────────┬───────────────────────────────────────┬───────────────────┐
+│  Explorer +       │  Code Files  │  Agent Bridge (auto)   │  Gemini / AGY     │
+│  Claude Code      ├───────────────────────────────────────┤  (Right Sidebar)  │
+│  (Left Sidebar)   │  Problems │ Terminal │ Codex (Bottom) │                   │
+└───────────────────┴───────────────────────────────────────┴───────────────────┘
+```
+
+- **1-Click Profile Import**: Press `Ctrl+Shift+P` (`Cmd+Shift+P` on macOS) → **`Profiles: Import Profile...`** → pick [`ide-setup/agent-bridge-cockpit.code-profile`](./ide-setup/agent-bridge-cockpit.code-profile) (or paste `https://raw.githubusercontent.com/Git-Aarya/agent-bridge-mcp/main/ide-setup/agent-bridge-cockpit.code-profile`).
+- **Keep Your Existing Profile**: See [`ide-setup/LAYOUT.md`](./ide-setup/LAYOUT.md) and [`ide-setup/settings.cockpit.json`](./ide-setup/settings.cockpit.json) for the 30-second manual setup.
 
 ---
 

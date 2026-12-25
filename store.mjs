@@ -111,10 +111,10 @@ export class BridgeStore {
   }
 
   initSchema() {
-    this.db.exec(`
+    const schemaSql = `
+      PRAGMA busy_timeout = 10000;
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
-      PRAGMA busy_timeout = 10000;
       PRAGMA foreign_keys = ON;
 
       CREATE TABLE IF NOT EXISTS agent_sessions (
@@ -236,7 +236,26 @@ export class BridgeStore {
       INSERT OR IGNORE INTO bridge_session
         (id, active, goal, started_by, workspace, channel, started_at, updated_at, seq, trigger_seq)
       VALUES (1, 0, '', '', '', 'default', NULL, 0, 0, 0);
-    `);
+    `;
+
+    for (let attempt = 0; attempt < 25; attempt++) {
+      try {
+        this.db.exec("PRAGMA busy_timeout = 10000;");
+        this.db.exec(schemaSql);
+        return;
+      } catch (err) {
+        const msg = String(err?.message || "");
+        const busy = msg.includes("database is locked") || msg.includes("SQLITE_BUSY");
+        if (busy && attempt < 24) {
+          const waitUntil = Date.now() + 25 + Math.floor(Math.random() * 60);
+          while (Date.now() < waitUntil) {
+            // brief jittered retry when multiple agents initialize a brand-new DB simultaneously
+          }
+          continue;
+        }
+        throw err;
+      }
+    }
   }
 
   close() {

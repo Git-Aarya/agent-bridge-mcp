@@ -415,7 +415,8 @@ function configureIdeExtension() {
   const folderName = `${extId}-${pkg.version}`;
 
   const ideRoots = [
-    { label: "Antigravity IDE", dir: path.join(HOME, ".antigravity", "extensions") },
+    { label: "Antigravity IDE", dir: path.join(HOME, ".antigravity-ide", "extensions") },
+    { label: "Antigravity", dir: path.join(HOME, ".antigravity", "extensions") },
     { label: "VS Code", dir: path.join(HOME, ".vscode", "extensions") },
     { label: "Cursor", dir: path.join(HOME, ".cursor", "extensions") },
   ];

@@ -1,0 +1,10 @@
+{
+  "workbench.activityBar.location": "top",
+  "workbench.panel.opensMaximized": "never",
+  "workbench.startupEditor": "none",
+  "window.zoomLevel": -1.2,
+  "window.zoomPerWindow": false,
+  "claudeCode.newLook": true,
+  "claudeCode.hideOnboarding": true,
+  "chatgpt.reviewDelivery": "inline"
+}
