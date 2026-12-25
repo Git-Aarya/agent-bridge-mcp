@@ -1,0 +1,57 @@
+{
+  "name": "agent-bridge-dashboard",
+  "displayName": "Agent Bridge Live Dashboard",
+  "description": "Automatically opens a live Agent Bridge tab in your editor area next to code files whenever Claude Code, Gemini, and Codex collaborate on demand.",
+  "version": "1.0.0",
+  "publisher": "local",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "agentBridge.openDashboard",
+        "title": "Agent Bridge: Open Live Dashboard"
+      },
+      {
+        "command": "agentBridge.openTerminalTab",
+        "title": "Agent Bridge: Open Terminal Monitor in Editor Tab"
+      },
+      {
+        "command": "agentBridge.stopSession",
+        "title": "Agent Bridge: Stop Active Session"
+      },
+      {
+        "command": "agentBridge.clearChannel",
+        "title": "Agent Bridge: Clear Channel"
+      }
+    ],
+    "configuration": {
+      "title": "Agent Bridge",
+      "properties": {
+        "agentBridge.autoOpenMode": {
+          "type": "string",
+          "enum": [
+            "dashboard",
+            "terminal",
+            "off"
+          ],
+          "default": "dashboard",
+          "description": "What to auto-open as an editor tab when an on-demand bridge session is triggered ('dashboard' = live UI tab, 'terminal' = watch.mjs terminal tab in editor area, 'off' = manual only)."
+        },
+        "agentBridge.bridgeDir": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override path to your agent-bridge-mcp directory. Leave blank to auto-detect from ~/.agent-bridge.json."
+        }
+      }
+    }
+  }
+}

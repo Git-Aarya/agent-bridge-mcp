@@ -1,0 +1,20 @@
+# Dependencies
+node_modules/
+
+# Runtime SQLite database, WAL files, and live dashboard state
+data/
+*.db
+*.db-wal
+*.db-shm
+live-state.json
+
+# Local user config backups created by setup.mjs (NEVER commit!)
+backups/
+
+# Packaged VSIX artifacts & logs
+*.vsix
+*.log
+.env
+.env.*
+.DS_Store
+Thumbs.db

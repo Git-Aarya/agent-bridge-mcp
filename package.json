@@ -1,0 +1,37 @@
+{
+  "name": "agent-bridge-mcp",
+  "version": "1.0.0",
+  "description": "Global, on-demand MCP bridge + auto-opening IDE editor-tab dashboard connecting Claude Code, Gemini (Antigravity), and Codex across any project.",
+  "type": "module",
+  "main": "server.mjs",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Git-Aarya/agent-bridge-mcp.git"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "claude-code",
+    "codex",
+    "gemini",
+    "antigravity",
+    "multi-agent",
+    "orchestration"
+  ],
+  "scripts": {
+    "setup": "node --no-warnings setup.mjs",
+    "uninstall": "node --no-warnings setup.mjs --uninstall",
+    "start": "node --no-warnings server.mjs",
+    "watch": "node --no-warnings watch.mjs",
+    "ctl": "node --no-warnings ctl.mjs",
+    "test": "node --no-warnings test/bridge.test.mjs && node --no-warnings test/extension.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "zod": "^3.25.0"
+  }
+}

@@ -1,0 +1,114 @@
+# Agent Bridge MCP
+
+A lightweight, global, **on-demand** [Model Context Protocol (MCP)](https://modelcontextprotocol.io) bridge and auto-opening IDE dashboard that connects **Claude Code**, **Gemini / Antigravity**, and **Codex** side by side across **any project** on your machine — with zero per-project setup and no background daemon to run.
+
+```text
+  Claude Code (claude) ──┐
+  Gemini / AGY (gemini) ─┼──▶ stdio MCP (server.mjs) ──▶ SQLite WAL (data/bridge.db)
+  Codex (codex) ─────────┘                                      │
+                                                                ▼ (on-demand trigger)
+                                                   IDE Editor Tab Dashboard
+                                                (opens automatically next to code)
+```
+
+---
+
+## Features
+
+- **100% On-Demand (Dormant by Default)**: Normal solo sessions stay completely untouched — no background chatter, no unexpected tool calls, no open tabs.
+- **Auto-Opening IDE Editor Tab**: The moment you trigger collaboration on any project, a live native-themed **Agent Bridge** tab automatically opens right next to your open code files (without stealing typing focus), showing connected agents, delegated tasks, live messages, active file locks, and shared memory — plus one-click **Terminal Tab**, **Clear**, and **Stop Session** buttons.
+- **True Multi-Agent Orchestration**:
+  - Direct & broadcast messaging with per-agent read receipts (`send_message`, `read_messages`)
+  - Structured task delegation with subtasks (`parent_task_id`) and DAG dependencies (`depends_on`)
+  - Atomic task claiming (`claim_task`) via SQLite `BEGIN IMMEDIATE`
+  - Real-time blocking long-poll (`wait_for_work`) with ~200 ms wakeup, fan-in waiting (`wait_mode: "any" | "all"`), and instant wakeup when a session is stopped
+  - Pull-on-demand shared blackboard (`shared_memory`) with zero passive token bloat
+  - Cooperative TTL file locks (`file_lock`) with cross-platform path normalization
+- **Zero-Daemon, Cross-Platform Architecture**: Uses Node 22's built-in `node:sqlite` in WAL mode. Works on **Windows, macOS, and Linux** with no native C++ compilation.
+
+---
+
+## Quick Start (3 Commands)
+
+**Requirements:** Node.js `>= 22.5.0` and one or more of Antigravity/Gemini, Claude Code, or Codex.
+
+```bash
+git clone https://github.com/Git-Aarya/agent-bridge-mcp.git
+cd agent-bridge-mcp
+npm install
+npm run setup
+```
+
+Then **reload your IDE window** (`Ctrl+Shift+P` / `Cmd+Shift+P` → **Developer: Reload Window**).
+
+### What `npm run setup` Does Safely
+- Auto-detects installed clients (or pass `--agents claude,gemini,codex` / `--all`, `--dry-run`, `--skip-extension`).
+- Backs up every touched config file locally into `backups/` (gitignored) before editing.
+- Registers `agent_bridge` in each agent's **global** MCP config with its own `BRIDGE_AGENT_ID`:
+  - **Antigravity / Gemini**: `~/.gemini/config/mcp_config.json` (+ `~/.gemini/settings.json` if present)
+  - **Claude Code**: `~/.claude.json`
+  - **Codex**: `~/.codex/config.toml` (`tool_timeout_sec = 360`)
+- Appends a fenced (`<!-- agent-bridge:start -->`) dormant-by-default rule without overwriting your existing `GEMINI.md`, `CLAUDE.md`, or `AGENTS.md`.
+- Installs global on-demand skills/commands: `/bridge` (Claude Code), `$bridge` (Codex), and `bridge` (Antigravity).
+- Installs the zero-dependency `agent-bridge-dashboard` extension into `~/.antigravity/extensions`, `~/.vscode/extensions`, and/or `~/.cursor/extensions` (whichever exist) and writes `~/.agent-bridge.json`.
+
+To cleanly remove everything later:
+```bash
+npm run uninstall
+```
+
+---
+
+## How to Use (Works in Any Project)
+
+### On-Demand Triggers
+| Agent | Trigger | Example |
+| --- | --- | --- |
+| **Claude Code** | `/bridge ...` | `/bridge listen implementer` · `/bridge orchestrate <goal>` · `/bridge stop` |
+| **Codex** | `$bridge ...` | `$bridge listen reviewer` · `$bridge orchestrate <goal>` · `$bridge stop` |
+| **Gemini / Antigravity** | Natural language (`bridge`) | *"Use the bridge to orchestrate `<goal>` with Claude implementing and Codex reviewing."* |
+
+### Example: Live 3-Agent Orchestration Loop
+1. **In Claude Code**: `/bridge listen implementer`
+2. **In Codex**: `$bridge listen reviewer`
+3. **In Gemini**: *"Use the bridge to plan `<feature>`, save the architecture to `shared_memory`, delegate implementation to `claude`, delegate tests & review (with `depends_on`) to `codex`, wait for both via `wait_for_work`, and summarize the results."*
+
+The **Agent Bridge** tab pops open right beside your files as soon as the session starts. Click **Stop Session** (or run `/bridge stop` / `$bridge stop`) to end collaboration and immediately halt any listening agents.
+
+---
+
+## Editor Tab Settings
+
+In Antigravity / VS Code settings:
+- `agentBridge.autoOpenMode`:
+  - `"dashboard"` *(default)* — auto-opens the interactive live Webview tab right next to your open files
+  - `"terminal"` — auto-opens `watch.mjs` directly inside an editor-area terminal tab
+  - `"off"` — manual only (`Ctrl+Shift+P` → **Agent Bridge: Open Live Dashboard**)
+- `agentBridge.bridgeDir`: optional override path (auto-detected from `~/.agent-bridge.json` by default).
+
+---
+
+## Exposed MCP Tools (`14`)
+
+| Category | Tools |
+| --- | --- |
+| **Session & Presence** | `bridge_session`, `bridge_status`, `register_agent` |
+| **Messaging** | `send_message`, `read_messages` |
+| **Tasks & Orchestration** | `delegate_task`, `list_tasks`, `get_task`, `claim_task`, `update_task`, `wait_for_work` |
+| **Shared State & Safety** | `shared_memory`, `file_lock`, `bridge_cleanup` |
+
+Also exposes MCP resources `bridge://status` and `bridge://tasks`.
+
+---
+
+## Development & Tests
+
+```bash
+npm test                                  # Spawns 3 concurrent stdio MCP servers + tests IDE extension
+node --no-warnings watch.mjs              # Standalone live terminal monitor
+node --no-warnings ctl.mjs status|stop    # CLI session control
+```
+
+## License
+
+MIT
