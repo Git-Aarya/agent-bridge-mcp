@@ -16,14 +16,20 @@ A lightweight, global, **on-demand** [Model Context Protocol (MCP)](https://mode
 ## Features
 
 - **100% On-Demand (Dormant by Default)**: Normal solo sessions stay completely untouched — no background chatter, no unexpected tool calls, no open tabs.
-- **Auto-Opening IDE Editor Tab**: The moment you trigger collaboration on any project, a live native-themed **Agent Bridge** tab automatically opens right next to your open code files (without stealing typing focus), showing connected agents, delegated tasks, live messages, active file locks, and shared memory — plus one-click **Terminal Tab**, **Clear**, and **Stop Session** buttons.
+- **Auto-Opening IDE Editor Tab**: The moment you trigger collaboration on any project, a live native-themed **Agent Bridge** tab automatically opens right next to your open code files (without stealing typing focus), showing:
+  - **Live AI Usage & Context Windows** separately for **Claude Code**, **Codex**, and **Gemini / Antigravity** (context window progress bars, Codex 5h/7d rate-limit meters & reset times, Claude rolling 5h/7d token activity, and self-reported agent telemetry — all read strictly from local session logs with zero credentials or network calls)
+  - **Live Alerts & One-Click Review Approval**: highlights unclaimed ready tasks waiting on non-listening peers and adds a one-click **Approve & Unlock** button on `review` tasks
+  - **Session Policy Bar**: displays active session-wide guardrails (`bridge_session(action="start", policy={...})`) automatically attached when workers claim tasks
+  - Connected agents with live `progress_note` updates, delegated tasks, live messages, active file locks, and shared memory — plus one-click **Refresh**, **Terminal Tab**, **Clear**, and **Stop Session** buttons.
 - **True Multi-Agent Orchestration**:
-  - Direct & broadcast messaging with per-agent read receipts (`send_message`, `read_messages`)
+  - Direct & broadcast messaging with per-agent read receipts (`send_message`, `read_messages` with newest-first history ordering and `include_all_agents` orchestrator audit mode)
+  - Compact-by-default `bridge_status` and `list_tasks` responses (omitting giant instruction blobs; use `get_task` or `compact: false` for full details)
   - Structured task delegation with subtasks (`parent_task_id`) and DAG dependencies (`depends_on`)
-  - Atomic task claiming (`claim_task`) via SQLite `BEGIN IMMEDIATE`
-  - Real-time blocking long-poll (`wait_for_work`) with ~200 ms wakeup, fan-in waiting (`wait_mode: "any" | "all"`), and instant wakeup when a session is stopped
+  - Atomic task claiming (`claim_task`) via SQLite `BEGIN IMMEDIATE`, automatically delivering active `session_policy` rules
+  - Real-time blocking long-poll (`wait_for_work`, safely capped at `120s` to stay below MCP RPC timeouts) with ~200 ms wakeup, fan-in waiting (`wait_mode: "any" | "all"`), and instant wakeup when a session is stopped
   - Pull-on-demand shared blackboard (`shared_memory`) with zero passive token bloat
-  - Cooperative TTL file locks (`file_lock`) with cross-platform path normalization
+  - Cooperative TTL file locks (`file_lock`) with cross-platform path normalization and automatic lock release when bound tasks complete, enter review, fail, or cancel
+  - Automatic pruning of dead-PID and stale duplicate idle agent sessions
 - **Zero-Daemon, Cross-Platform Architecture**: Uses Node 22's built-in `node:sqlite` in WAL mode. Works on **Windows, macOS, and Linux** with no native C++ compilation.
 
 ---

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
+import { collectAllUsage } from "./usage.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -242,6 +243,7 @@ export class BridgeStore {
       try {
         this.db.exec("PRAGMA busy_timeout = 10000;");
         this.db.exec(schemaSql);
+        this.migrateSchema();
         return;
       } catch (err) {
         const msg = String(err?.message || "");
@@ -256,6 +258,25 @@ export class BridgeStore {
         throw err;
       }
     }
+  }
+
+  safeAddColumn(table, columnDef) {
+    try {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${columnDef}`);
+    } catch (err) {
+      const msg = String(err?.message || "");
+      if (!msg.includes("duplicate column name")) {
+        throw err;
+      }
+    }
+  }
+
+  migrateSchema() {
+    this.safeAddColumn("bridge_session", "policy TEXT NOT NULL DEFAULT '{}'");
+    this.safeAddColumn("agent_sessions", "progress_note TEXT NOT NULL DEFAULT ''");
+    this.safeAddColumn("agent_sessions", "progress_updated_at INTEGER");
+    this.safeAddColumn("agent_sessions", "usage_json TEXT NOT NULL DEFAULT '{}'");
+    this.safeAddColumn("file_locks", "session_id TEXT NOT NULL DEFAULT ''");
   }
 
   close() {
@@ -310,6 +331,8 @@ export class BridgeStore {
     channel,
     status,
     currentTaskId,
+    progressNote,
+    usage,
     pid = process.pid,
   }) {
     const ts = nowMs();
@@ -325,8 +348,8 @@ export class BridgeStore {
         this.db
           .prepare(
             `INSERT INTO agent_sessions
-            (session_id, agent_id, display_name, role, capabilities, workspace, channel, status, current_task_id, pid, started_at, last_seen_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            (session_id, agent_id, display_name, role, capabilities, workspace, channel, status, current_task_id, progress_note, progress_updated_at, usage_json, pid, started_at, last_seen_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
             sessionId,
@@ -338,11 +361,25 @@ export class BridgeStore {
             normChannel || "default",
             status || "online",
             currentTaskId ?? null,
+            progressNote || "",
+            progressNote ? ts : null,
+            JSON.stringify(usage && typeof usage === "object" ? usage : {}),
             pid ?? null,
             ts,
             ts
           );
       } else {
+        const nextProgressNote =
+          progressNote !== undefined ? String(progressNote || "") : existing.progress_note || "";
+        const nextProgressAt =
+          progressNote !== undefined && progressNote !== ""
+            ? ts
+            : existing.progress_updated_at ?? null;
+        const nextUsageJson =
+          usage !== undefined
+            ? JSON.stringify(usage && typeof usage === "object" ? usage : {})
+            : existing.usage_json || "{}";
+
         this.db
           .prepare(
             `UPDATE agent_sessions SET
@@ -354,6 +391,9 @@ export class BridgeStore {
               channel = ?,
               status = ?,
               current_task_id = ?,
+              progress_note = ?,
+              progress_updated_at = ?,
+              usage_json = ?,
               pid = ?,
               last_seen_at = ?
             WHERE session_id = ?`
@@ -369,6 +409,9 @@ export class BridgeStore {
             normChannel !== null ? normChannel : existing.channel,
             status !== undefined ? status : existing.status,
             currentTaskId !== undefined ? currentTaskId : existing.current_task_id,
+            nextProgressNote,
+            nextProgressAt,
+            nextUsageJson,
             pid ?? existing.pid,
             ts,
             sessionId
@@ -414,15 +457,46 @@ export class BridgeStore {
 
   pruneDeadSessions() {
     const rows = this.db
-      .prepare("SELECT session_id, pid, status, last_seen_at FROM agent_sessions WHERE status != 'offline'")
+      .prepare(
+        "SELECT session_id, agent_id, workspace, pid, status, current_task_id, role, started_at, last_seen_at FROM agent_sessions WHERE status != 'offline'"
+      )
       .all();
-    const dead = [];
+    const dead = new Set();
+    const aliveByAgent = new Map();
+
     for (const row of rows) {
       if (row.pid && !isPidAlive(row.pid)) {
-        dead.push(row.session_id);
+        dead.add(row.session_id);
+      } else {
+        const list = aliveByAgent.get(row.agent_id) || [];
+        list.push(row);
+        aliveByAgent.set(row.agent_id, list);
       }
     }
-    if (dead.length > 0) {
+
+    const ts = nowMs();
+    for (const [, list] of aliveByAgent.entries()) {
+      if (list.length <= 1) continue;
+      list.sort((a, b) => Number(b.last_seen_at || 0) - Number(a.last_seen_at || 0));
+      const hasPrimary = list.some(
+        (s) => s.status === "busy" || s.status === "listening" || s.current_task_id || s.role
+      );
+      if (!hasPrimary) continue;
+      for (let i = 1; i < list.length; i++) {
+        const dup = list[i];
+        const ageMs = ts - Number(dup.started_at || 0);
+        if (
+          !dup.current_task_id &&
+          !dup.role &&
+          dup.status === "online" &&
+          ageMs > 120_000
+        ) {
+          dead.add(dup.session_id);
+        }
+      }
+    }
+
+    if (dead.size > 0) {
       this.withWriteTx(() => {
         const stmt = this.db.prepare("UPDATE agent_sessions SET status = 'offline' WHERE session_id = ?");
         for (const sid of dead) stmt.run(sid);
@@ -460,6 +534,11 @@ export class BridgeStore {
       channel: row.channel,
       status: row.status,
       current_task_id: row.current_task_id,
+      progress_note: row.progress_note || "",
+      progress_updated_at: row.progress_updated_at
+        ? new Date(row.progress_updated_at).toISOString()
+        : null,
+      usage: safeJsonParse(row.usage_json, {}),
       pid: row.pid,
       started_at: new Date(row.started_at).toISOString(),
       last_seen_at: new Date(row.last_seen_at).toISOString(),
@@ -543,6 +622,8 @@ export class BridgeStore {
     threadId = null,
     taskId = null,
     includeSent = false,
+    includeAllAgents = false,
+    order = null,
     limit = 30,
     markRead = true,
     allChannels = false,
@@ -556,12 +637,14 @@ export class BridgeStore {
       params.push(normalizeChannel(channel));
     }
 
-    if (includeSent) {
-      clauses.push("(m.recipient = ? OR m.recipient = 'all' OR m.sender = ?)");
-      params.push(normAgent, normAgent);
-    } else {
-      clauses.push("(m.recipient = ? OR (m.recipient = 'all' AND m.sender != ?))");
-      params.push(normAgent, normAgent);
+    if (!includeAllAgents) {
+      if (includeSent) {
+        clauses.push("(m.recipient = ? OR m.recipient = 'all' OR m.sender = ?)");
+        params.push(normAgent, normAgent);
+      } else {
+        clauses.push("(m.recipient = ? OR (m.recipient = 'all' AND m.sender != ?))");
+        params.push(normAgent, normAgent);
+      }
     }
 
     if (from) {
@@ -581,6 +664,11 @@ export class BridgeStore {
     }
 
     const safeLimit = Math.max(1, Math.min(200, Number(limit) || 30));
+    const sortDir = (order === "asc" || order === "desc")
+      ? order.toUpperCase()
+      : unreadOnly
+        ? "ASC"
+        : "DESC";
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
 
     const rows = this.db
@@ -589,7 +677,7 @@ export class BridgeStore {
          FROM messages m
          LEFT JOIN message_reads mr ON mr.message_id = m.id AND mr.agent_id = ?
          ${where}
-         ORDER BY m.id ASC
+         ORDER BY m.id ${sortDir}
          LIMIT ?`
       )
       .all(normAgent, ...params, safeLimit);
@@ -764,6 +852,33 @@ export class BridgeStore {
     };
   }
 
+  formatTaskSummary(row) {
+    if (!row) return null;
+    const dependsOn = safeJsonParse(row.depends_on, []);
+    const depState = this.areDependenciesSatisfied(dependsOn);
+    const files = safeJsonParse(row.files, []);
+    const res = String(row.result || "");
+    return {
+      id: row.id,
+      channel: row.channel,
+      parent_task_id: row.parent_task_id,
+      title: row.title,
+      created_by: row.created_by,
+      assigned_to: row.assigned_to,
+      claimed_by: row.claimed_by,
+      status: row.status,
+      priority: row.priority,
+      ready: row.status === "pending" && depState.ready,
+      depends_on: dependsOn,
+      pending_dependencies: depState.pending_dependencies,
+      files_count: files.length,
+      result_preview: res.length > 200 ? `${res.slice(0, 200)}...` : res,
+      created_at: new Date(row.created_at).toISOString(),
+      updated_at: new Date(row.updated_at).toISOString(),
+      completed_at: row.completed_at ? new Date(row.completed_at).toISOString() : null,
+    };
+  }
+
   getTask(taskId, { includeEvents = true, includeMessages = true, includeSubtasks = true } = {}) {
     const row = this.db.prepare("SELECT * FROM tasks WHERE id = ?").get(taskId);
     if (!row) return null;
@@ -804,6 +919,7 @@ export class BridgeStore {
     status = null,
     parentTaskId = null,
     readyOnly = false,
+    compact = true,
     limit = 50,
   } = {}) {
     const clauses = [];
@@ -864,7 +980,7 @@ export class BridgeStore {
       )
       .all(...params, safeLimit);
 
-    let formatted = rows.map((r) => this.formatTask(r));
+    let formatted = rows.map((r) => (compact ? this.formatTaskSummary(r) : this.formatTask(r)));
     if (readyOnly) {
       formatted = formatted.filter((t) => t.ready);
     }
@@ -924,12 +1040,19 @@ export class BridgeStore {
 
       if (sessionId) {
         this.db
-          .prepare("UPDATE agent_sessions SET status = 'busy', current_task_id = ?, last_seen_at = ? WHERE session_id = ?")
-          .run(taskId, ts, sessionId);
+          .prepare(
+            "UPDATE agent_sessions SET status = 'busy', current_task_id = ?, progress_note = ?, progress_updated_at = ?, last_seen_at = ? WHERE session_id = ?"
+          )
+          .run(taskId, `Working on #${taskId}: ${row.title}`, ts, ts, sessionId);
       }
 
       this._bumpSessionTx({ autoActivate: false, triggerDashboard: false, ts });
-      return { ok: true, task: this.getTask(taskId) };
+      const sess = this.getBridgeSession();
+      const response = { ok: true, task: this.getTask(taskId) };
+      if (sess.policy && Object.keys(sess.policy).length > 0) {
+        response.session_policy = sess.policy;
+      }
+      return response;
     });
   }
 
@@ -943,6 +1066,7 @@ export class BridgeStore {
     artifacts = null,
     reassignTo = null,
     notifyCreator = true,
+    usage = null,
   }) {
     const normAgent = normalizeAgentId(agentId);
     const ts = nowMs();
@@ -994,15 +1118,56 @@ export class BridgeStore {
         )
         .run(taskId, normAgent, eventType, eventParts.join(" | ") || "Updated task", ts);
 
-      if (
-        sessionId &&
-        ["completed", "failed", "cancelled", "review"].includes(nextStatus)
-      ) {
-        this.db
-          .prepare(
-            "UPDATE agent_sessions SET status = 'idle', current_task_id = CASE WHEN current_task_id = ? THEN NULL ELSE current_task_id END, last_seen_at = ? WHERE session_id = ?"
-          )
-          .run(taskId, ts, sessionId);
+      let releasedLocks = 0;
+      if (["completed", "failed", "cancelled", "review"].includes(nextStatus)) {
+        releasedLocks = this.db
+          .prepare("DELETE FROM file_locks WHERE task_id = ?")
+          .run(taskId).changes;
+      }
+
+      if (sessionId) {
+        if (["completed", "failed", "cancelled", "review"].includes(nextStatus)) {
+          this.db
+            .prepare(
+              `UPDATE agent_sessions
+               SET status = 'idle',
+                   current_task_id = CASE WHEN current_task_id = ? THEN NULL ELSE current_task_id END,
+                   progress_note = ?,
+                   progress_updated_at = ?,
+                   usage_json = CASE WHEN ? IS NOT NULL THEN ? ELSE usage_json END,
+                   last_seen_at = ?
+               WHERE session_id = ?`
+            )
+            .run(
+              taskId,
+              note || `Finished #${taskId} (${nextStatus})`,
+              ts,
+              usage ? 1 : null,
+              usage ? JSON.stringify(usage) : null,
+              ts,
+              sessionId
+            );
+        } else if (note || usage) {
+          this.db
+            .prepare(
+              `UPDATE agent_sessions
+               SET progress_note = CASE WHEN ? != '' THEN ? ELSE progress_note END,
+                   progress_updated_at = CASE WHEN ? != '' THEN ? ELSE progress_updated_at END,
+                   usage_json = CASE WHEN ? IS NOT NULL THEN ? ELSE usage_json END,
+                   last_seen_at = ?
+               WHERE session_id = ?`
+            )
+            .run(
+              note || "",
+              note || "",
+              note || "",
+              ts,
+              usage ? 1 : null,
+              usage ? JSON.stringify(usage) : null,
+              ts,
+              sessionId
+            );
+        }
       }
 
       // Auto-notify relevant peer on handoff or completion
@@ -1058,7 +1223,7 @@ export class BridgeStore {
       }
 
       this._bumpSessionTx({ autoActivate: false, triggerDashboard: false, ts });
-      return { ok: true, task: this.getTask(taskId) };
+      return { ok: true, released_locks: releasedLocks, task: this.getTask(taskId) };
     });
   }
 
@@ -1153,7 +1318,7 @@ export class BridgeStore {
     });
   }
 
-  acquireFileLock({ filePath, agentId, taskId = null, reason = "", ttlSeconds = 900 }) {
+  acquireFileLock({ filePath, agentId, sessionId = "", taskId = null, reason = "", ttlSeconds = 900 }) {
     const normAgent = normalizeAgentId(agentId);
     const pathKey = normalizeFilePathKey(filePath);
     const ts = nowMs();
@@ -1173,15 +1338,16 @@ export class BridgeStore {
 
       this.db
         .prepare(
-          `INSERT INTO file_locks (path_key, display_path, agent_id, task_id, reason, acquired_at, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO file_locks (path_key, display_path, agent_id, session_id, task_id, reason, acquired_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(path_key) DO UPDATE SET
              display_path = excluded.display_path,
+             session_id = excluded.session_id,
              task_id = excluded.task_id,
              reason = excluded.reason,
              expires_at = excluded.expires_at`
         )
-        .run(pathKey, filePath, normAgent, taskId ?? null, reason || "", ts, expiresAt);
+        .run(pathKey, filePath, normAgent, sessionId || "", taskId ?? null, reason || "", ts, expiresAt);
 
       const updated = this.db.prepare("SELECT * FROM file_locks WHERE path_key = ?").get(pathKey);
       this._bumpSessionTx({ autoActivate: false, triggerDashboard: false, ts });
@@ -1230,6 +1396,7 @@ export class BridgeStore {
     return {
       path: row.display_path,
       agent_id: row.agent_id,
+      session_id: row.session_id || "",
       task_id: row.task_id,
       reason: row.reason,
       acquired_at: new Date(row.acquired_at).toISOString(),
@@ -1331,6 +1498,7 @@ export class BridgeStore {
         started_by: "",
         workspace: "",
         channel: "default",
+        policy: {},
         started_at: null,
         updated_at: null,
         seq: 0,
@@ -1343,6 +1511,7 @@ export class BridgeStore {
       started_by: row.started_by || "",
       workspace: row.workspace || "",
       channel: row.channel || "default",
+      policy: safeJsonParse(row.policy, {}),
       started_at: row.started_at ? new Date(row.started_at).toISOString() : null,
       updated_at: row.updated_at ? new Date(row.updated_at).toISOString() : null,
       seq: Number(row.seq || 0),
@@ -1355,6 +1524,7 @@ export class BridgeStore {
     goal = "",
     workspace = "",
     channel = "default",
+    policy = null,
     clearPrevious = false,
   } = {}) {
     const ts = nowMs();
@@ -1370,14 +1540,18 @@ export class BridgeStore {
       const cur = this.db.prepare("SELECT * FROM bridge_session WHERE id = 1").get();
       const nextSeq = Number(cur?.seq || 0) + 1;
       const nextTriggerSeq = Number(cur?.trigger_seq || 0) + 1;
+      const nextPolicyJson =
+        policy !== null && policy !== undefined
+          ? JSON.stringify(policy && typeof policy === "object" ? policy : {})
+          : cur?.policy || "{}";
       this.db
         .prepare(
           `UPDATE bridge_session
-           SET active = 1, goal = ?, started_by = ?, workspace = ?, channel = ?,
+           SET active = 1, goal = ?, started_by = ?, workspace = ?, channel = ?, policy = ?,
                started_at = ?, updated_at = ?, seq = ?, trigger_seq = ?
            WHERE id = 1`
         )
-        .run(goal || "", normAgent, workspace || "", normChannel, ts, ts, nextSeq, nextTriggerSeq);
+        .run(goal || "", normAgent, workspace || "", normChannel, nextPolicyJson, ts, ts, nextSeq, nextTriggerSeq);
       return this.getBridgeSession();
     });
 
@@ -1407,13 +1581,55 @@ export class BridgeStore {
     return session;
   }
 
+  computeAlerts(agents = [], tasks = [], { unclaimedAfterSec = 30 } = {}) {
+    const alerts = [];
+    const now = nowMs();
+    const agentsById = new Map();
+    for (const a of agents) {
+      const list = agentsById.get(a.agent_id) || [];
+      list.push(a);
+      agentsById.set(a.agent_id, list);
+    }
+
+    for (const t of tasks) {
+      if (t.status === "review") {
+        alerts.push({
+          kind: "review_waiting",
+          task_id: t.id,
+          title: t.title,
+          claimed_by: t.claimed_by || t.assigned_to,
+          created_by: t.created_by,
+        });
+      } else if (t.status === "pending" && t.ready && t.assigned_to && t.assigned_to !== "any") {
+        const updatedMs = Date.parse(t.updated_at || t.created_at || 0);
+        const waitSec = Number.isFinite(updatedMs) ? Math.max(0, Math.floor((now - updatedMs) / 1000)) : 0;
+        const peers = agentsById.get(t.assigned_to) || [];
+        const isListeningOrBusy = peers.some((p) => p.status === "listening" || p.status === "busy");
+        if (!isListeningOrBusy && waitSec >= unclaimedAfterSec) {
+          alerts.push({
+            kind: "unclaimed_ready_task",
+            task_id: t.id,
+            title: t.title,
+            assigned_to: t.assigned_to,
+            waiting_seconds: waitSec,
+            assignee_status: peers.length > 0 ? peers[0].status : "offline",
+          });
+        }
+      }
+    }
+
+    return alerts;
+  }
+
   writeLiveState() {
     if (!this.liveStatePath) return;
     try {
       const session = this.getBridgeSession();
       const agents = this.listAgents({ includeOffline: false });
-      const tasks = this.listTasks({ allChannels: true, limit: 40 });
+      const tasks = this.listTasks({ allChannels: true, compact: false, limit: 40 });
       const locks = this.listFileLocks();
+      const alerts = this.computeAlerts(agents, tasks);
+      const usage = collectAllUsage(agents);
       const recentMessages = this.db
         .prepare("SELECT * FROM messages ORDER BY id DESC LIMIT 40")
         .all()
@@ -1440,6 +1656,8 @@ export class BridgeStore {
         messages: recentMessages,
         locks,
         memory,
+        alerts,
+        usage,
       };
 
       const tmpPath = `${this.liveStatePath}.${process.pid}.tmp`;
@@ -1462,7 +1680,7 @@ export class BridgeStore {
 
   // -------------------- Snapshot --------------------
 
-  getSnapshot({ agentId, channel = "default", allChannels = false }) {
+  getSnapshot({ agentId, channel = "default", allChannels = false, compact = true, includeUsage = false }) {
     const normAgent = normalizeAgentId(agentId);
     const session = this.getBridgeSession();
     const agents = this.listAgents({ includeOffline: false });
@@ -1472,12 +1690,14 @@ export class BridgeStore {
       channel,
       allChannels,
       status: "active",
+      compact,
       limit: 50,
     });
     const locks = this.listFileLocks();
     const memoryKeys = this.listMemory({ channel });
+    const alerts = this.computeAlerts(agents, activeTasks);
 
-    return {
+    const snapshot = {
       you: normAgent,
       bridge_session: session,
       channel: allChannels ? "*" : normalizeChannel(channel),
@@ -1486,6 +1706,11 @@ export class BridgeStore {
       active_tasks: activeTasks,
       file_locks: locks,
       shared_memory_keys: memoryKeys,
+      alerts,
     };
+    if (includeUsage) {
+      snapshot.usage = collectAllUsage(agents);
+    }
+    return snapshot;
   }
 }

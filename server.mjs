@@ -117,13 +117,17 @@ server.registerTool(
         .boolean()
         .optional()
         .describe("When starting, optionally clear old messages/tasks/memory in this channel first (default false)."),
+      policy: z
+        .record(z.any())
+        .optional()
+        .describe("Optional session-wide guardrails/policy object (e.g. git_commit_owner, forbid_coauthored_by, forbidden_terms, work_split) automatically attached when workers claim tasks."),
       release_locks: z
         .boolean()
         .optional()
         .describe("When stopping, release all active file locks (default true)."),
     },
   },
-  async ({ action, goal, workspace, channel, clear_previous, release_locks }) => {
+  async ({ action, goal, workspace, channel, clear_previous, policy, release_locks }) => {
     touch();
     const ch = channel || DEFAULT_CHANNEL;
     if (action === "start") {
@@ -132,6 +136,7 @@ server.registerTool(
         goal: goal || "",
         workspace: workspace || "",
         channel: ch,
+        policy: policy ?? null,
         clearPrevious: Boolean(clear_previous),
       });
       return jsonText({ ok: true, action: "start", session });
@@ -162,15 +167,25 @@ server.registerTool(
         .boolean()
         .optional()
         .describe("If true, inspect messages and tasks across all channels."),
+      compact: z
+        .boolean()
+        .optional()
+        .describe("Return compact task summaries without full instructions blobs (default true)."),
+      include_usage: z
+        .boolean()
+        .optional()
+        .describe("Include local + reported AI usage limits and context window telemetry (default false)."),
     },
   },
-  async ({ channel, all_channels }) => {
+  async ({ channel, all_channels, compact, include_usage }) => {
     touch();
     const ch = channel || DEFAULT_CHANNEL;
     const snapshot = store.getSnapshot({
       agentId: AGENT_ID,
       channel: ch,
       allChannels: Boolean(all_channels),
+      compact: compact ?? true,
+      includeUsage: Boolean(include_usage),
     });
     return jsonText({
       session_id: SESSION_ID,
@@ -211,9 +226,17 @@ server.registerTool(
         .string()
         .optional()
         .describe("Optional friendly label, e.g. 'Claude Code (Opus)'."),
+      progress_note: z
+        .string()
+        .optional()
+        .describe("Optional live progress note shown on your agent card in the dashboard."),
+      usage: z
+        .record(z.any())
+        .optional()
+        .describe("Optional self-reported usage/context telemetry (e.g. { model, context_used, context_limit, quota_used_percent, quota_label, quota_resets_at, plan })."),
     },
   },
-  async ({ role, workspace, capabilities, status, channel, display_name }) => {
+  async ({ role, workspace, capabilities, status, channel, display_name, progress_note, usage }) => {
     const session = store.upsertSession({
       sessionId: SESSION_ID,
       agentId: AGENT_ID,
@@ -223,6 +246,8 @@ server.registerTool(
       workspace,
       channel,
       status: status || "online",
+      progressNote: progress_note,
+      usage,
       pid: process.pid,
     });
     const peers = store.listAgents({ includeOffline: false });
@@ -317,6 +342,14 @@ server.registerTool(
         .boolean()
         .optional()
         .describe("Include messages you sent (useful when viewing full thread history)."),
+      include_all_agents: z
+        .boolean()
+        .optional()
+        .describe("Include messages between all peer agents in the channel (useful for orchestrators auditing handoffs)."),
+      order: z
+        .enum(["asc", "desc"])
+        .optional()
+        .describe("Sort order by message ID. Defaults to 'asc' when unread_only=true, 'desc' (newest first) when unread_only=false."),
       mark_read: z
         .boolean()
         .optional()
@@ -332,6 +365,8 @@ server.registerTool(
     thread_id,
     task_id,
     include_sent,
+    include_all_agents,
+    order,
     mark_read,
     limit,
     channel,
@@ -347,6 +382,8 @@ server.registerTool(
       threadId: thread_id || null,
       taskId: task_id ?? null,
       includeSent: Boolean(include_sent),
+      includeAllAgents: Boolean(include_all_agents),
+      order: order || null,
       limit: limit || 30,
       markRead: mark_read ?? true,
     });
@@ -451,6 +488,10 @@ server.registerTool(
         .boolean()
         .optional()
         .describe("If true, only return pending tasks whose dependencies are all completed."),
+      compact: z
+        .boolean()
+        .optional()
+        .describe("Return compact summaries without full instructions text (default true). Use get_task(task_id) for full instructions."),
       limit: z.number().int().min(1).max(200).optional().describe("Max tasks to return (default 50)."),
       channel: z.string().optional().describe("Coordination channel (default 'default')."),
       all_channels: z.boolean().optional().describe("List tasks across all channels."),
@@ -462,6 +503,7 @@ server.registerTool(
     status,
     parent_task_id,
     ready_only,
+    compact,
     limit,
     channel,
     all_channels,
@@ -476,6 +518,7 @@ server.registerTool(
       status: status || null,
       parentTaskId: parent_task_id ?? null,
       readyOnly: Boolean(ready_only),
+      compact: compact ?? true,
       limit: limit || 50,
     });
     return jsonText({
@@ -565,9 +608,13 @@ server.registerTool(
         .boolean()
         .optional()
         .describe("Automatically send a bridge notification on completion/review/blocked/handoff (default true)."),
+      usage: z
+        .record(z.any())
+        .optional()
+        .describe("Optional self-reported usage/context telemetry to update on your agent session."),
     },
   },
-  async ({ task_id, status, note, result, artifacts, reassign_to, notify_creator }) => {
+  async ({ task_id, status, note, result, artifacts, reassign_to, notify_creator, usage }) => {
     touch();
     const res = store.updateTask({
       taskId: task_id,
@@ -579,6 +626,7 @@ server.registerTool(
       artifacts: artifacts ?? null,
       reassignTo: reassign_to || null,
       notifyCreator: notify_creator ?? true,
+      usage: usage ?? null,
     });
     if (res.ok && store.getBridgeSession().active) store.writeLiveState();
     return jsonText(res);
@@ -595,9 +643,9 @@ server.registerTool(
       timeout_seconds: z
         .number()
         .min(1)
-        .max(300)
+        .max(120)
         .optional()
-        .describe("How long to wait before returning cleanly (default 45s, max 300s)."),
+        .describe("How long to wait before returning cleanly (default 45s, max 120s to stay safely under MCP RPC timeouts)."),
       watch_task_ids: z
         .array(z.number().int().positive())
         .optional()
@@ -632,7 +680,7 @@ server.registerTool(
   ) => {
     const ch = channel || DEFAULT_CHANNEL;
     const allCh = Boolean(all_channels);
-    const timeoutSec = Math.max(1, Math.min(300, Number(timeout_seconds) || 45));
+    const timeoutSec = Math.max(1, Math.min(120, Number(timeout_seconds) || 45));
     const watchIds = Array.isArray(watch_task_ids) ? watch_task_ids : [];
     const watchIdSet = new Set(watchIds);
     const mode = wait_mode || "all";
@@ -695,6 +743,7 @@ server.registerTool(
           assignee: includeOpen ? "me" : "mine_only",
           status: "pending",
           readyOnly: true,
+          compact: true,
           limit: 50,
         });
         const readyTasks = candidateTasks.filter(
@@ -860,6 +909,7 @@ server.registerTool(
       const res = store.acquireFileLock({
         filePath: file_path,
         agentId: AGENT_ID,
+        sessionId: SESSION_ID,
         taskId: task_id ?? null,
         reason: reason || "",
         ttlSeconds: ttl_seconds || 900,

@@ -392,6 +392,109 @@ function buildWebviewHtml(webview) {
       padding: 12px 4px;
       font-size: 12px;
     }
+
+    .alerts-strip {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+
+    .alert-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 8px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      border: 1px solid rgba(251, 191, 36, 0.45);
+      background: rgba(251, 191, 36, 0.1);
+      color: #fde68a;
+    }
+
+    .alert-bar.review {
+      border-color: rgba(192, 132, 252, 0.45);
+      background: rgba(192, 132, 252, 0.12);
+      color: #e9d5ff;
+    }
+
+    .policy-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 12px;
+      border-radius: 8px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      margin-bottom: 12px;
+      font-size: 11.5px;
+    }
+
+    .usage-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    .usage-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .meter-block {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .meter-label {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    .meter-track {
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+    }
+
+    .meter-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: #34d399;
+      transition: width 0.2s ease;
+    }
+
+    .meter-fill.warn { background: #fbbf24; }
+    .meter-fill.crit { background: #f87171; }
+
+    button.approve {
+      background: rgba(52, 211, 153, 0.16);
+      border-color: rgba(52, 211, 153, 0.45);
+      color: #34d399;
+      padding: 3px 9px;
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+
+    button.approve:hover {
+      background: rgba(52, 211, 153, 0.28);
+    }
   </style>
 </head>
 <body>
@@ -404,12 +507,18 @@ function buildWebviewHtml(webview) {
       <div id="sessionMeta" class="meta-line">Waiting for an on-demand bridge session...</div>
     </div>
     <div class="actions">
-      <button id="btnRefresh" title="Sync from SQLite">Refresh</button>
+      <button id="btnRefresh" title="Sync from SQLite & local AI usage logs">Refresh</button>
       <button id="btnTerminal" title="Open live CLI monitor in an editor terminal tab">Terminal Tab</button>
       <button id="btnClear" title="Clear messages, tasks, and memory in default channel">Clear</button>
       <button id="btnStop" class="danger" title="Stop active session and halt listening peers">Stop Session</button>
     </div>
   </div>
+
+  <div id="alertsStrip" class="alerts-strip" style="display:none;"></div>
+  <div id="policyBar" class="policy-bar" style="display:none;"></div>
+
+  <div class="section-title"><span>AI Usage &amp; Context Windows</span><span id="usageUpdated" class="mono"></span></div>
+  <div id="usageRow" class="usage-grid"></div>
 
   <div class="section-title"><span>Connected Agents</span><span id="updatedAt" class="mono"></span></div>
   <div id="agentsRow" class="agents-row"></div>
@@ -460,11 +569,37 @@ function buildWebviewHtml(webview) {
       try { return new Date(iso).toLocaleTimeString(); } catch { return iso; }
     }
 
+    function fmtTokens(n) {
+      const v = Number(n || 0);
+      if (!Number.isFinite(v)) return "0";
+      if (v >= 1_000_000) return (v / 1_000_000).toFixed(2) + "M";
+      if (v >= 1_000) return (v / 1_000).toFixed(1) + "k";
+      return String(Math.round(v));
+    }
+
+    function meterClass(pct) {
+      const v = Number(pct || 0);
+      if (v >= 85) return "crit";
+      if (v >= 60) return "warn";
+      return "";
+    }
+
+    function renderMeter(label, rightText, pct) {
+      const clamped = Math.max(0, Math.min(100, Number(pct || 0)));
+      return '<div class="meter-block">' +
+        '<div class="meter-label"><span>' + esc(label) + '</span><span class="mono">' + esc(rightText) + '</span></div>' +
+        '<div class="meter-track"><div class="meter-fill ' + meterClass(clamped) + '" style="width:' + clamped.toFixed(1) + '%;"></div></div>' +
+      '</div>';
+    }
+
     function render(state) {
       if (!state) {
         document.getElementById("sessionPill").className = "status-pill inactive";
         document.getElementById("sessionLabel").textContent = "Dormant";
         document.getElementById("sessionMeta").textContent = "No bridge activity yet. Invoke /bridge (Claude), $bridge (Codex), or ask Gemini to bridge.";
+        document.getElementById("alertsStrip").style.display = "none";
+        document.getElementById("policyBar").style.display = "none";
+        document.getElementById("usageRow").innerHTML = '<div class="empty">No usage telemetry loaded yet. Click Refresh to sync.</div>';
         document.getElementById("agentsRow").innerHTML = '<div class="empty">No active sessions reported yet.</div>';
         document.getElementById("tasksList").innerHTML = '<div class="empty">No tasks yet.</div>';
         document.getElementById("msgsList").innerHTML = '<div class="empty">No messages yet.</div>';
@@ -486,6 +621,88 @@ function buildWebviewHtml(webview) {
       if (sess.started_by) metaParts.push("Started by: " + sess.started_by);
       document.getElementById("sessionMeta").textContent = metaParts.join("  |  ") || (active ? "Bridge active" : "Dormant until requested");
 
+      // Alerts strip
+      const alerts = state.alerts || [];
+      const alertsStrip = document.getElementById("alertsStrip");
+      if (alerts.length === 0) {
+        alertsStrip.style.display = "none";
+        alertsStrip.innerHTML = "";
+      } else {
+        alertsStrip.style.display = "flex";
+        alertsStrip.innerHTML = alerts.map((al) => {
+          if (al.kind === "review_waiting") {
+            return '<div class="alert-bar review">' +
+              '<span><strong>Review waiting:</strong> Task #' + al.task_id + ' (' + esc(al.title) + ') submitted by ' + esc(al.claimed_by) + '</span>' +
+              '<button class="approve" data-approve="' + al.task_id + '">Approve &amp; Unlock</button>' +
+            '</div>';
+          }
+          return '<div class="alert-bar">' +
+            '<span><strong>Unclaimed ready task:</strong> #' + al.task_id + ' (' + esc(al.title) + ') waiting ' + al.waiting_seconds + 's — <strong>' + esc(al.assigned_to) + '</strong> is ' + esc(al.assignee_status) + ' (not listening)</span>' +
+          '</div>';
+        }).join("");
+      }
+
+      // Session Policy bar
+      const policy = sess.policy && typeof sess.policy === "object" ? sess.policy : {};
+      const policyKeys = Object.keys(policy);
+      const policyBar = document.getElementById("policyBar");
+      if (policyKeys.length === 0) {
+        policyBar.style.display = "none";
+        policyBar.innerHTML = "";
+      } else {
+        policyBar.style.display = "flex";
+        policyBar.innerHTML = '<strong style="color:var(--muted);text-transform:uppercase;font-size:10.5px;letter-spacing:0.6px;margin-right:4px;">Policy</strong>' +
+          policyKeys.map((k) => {
+            const val = typeof policy[k] === "object" ? JSON.stringify(policy[k]) : String(policy[k]);
+            return '<span class="pill">' + esc(k) + ': ' + esc(val) + '</span>';
+          }).join("");
+      }
+
+      // AI Usage & Context Windows
+      const usage = state.usage || {};
+      const tools = usage.tools || [];
+      document.getElementById("usageUpdated").textContent = usage.collected_at ? ("Synced " + fmtTime(usage.collected_at)) : "";
+      const usageRow = document.getElementById("usageRow");
+      if (tools.length === 0) {
+        usageRow.innerHTML = '<div class="empty">No local AI usage telemetry detected yet.</div>';
+      } else {
+        usageRow.innerHTML = tools.map((u) => {
+          const planTag = u.plan ? (' · ' + u.plan) : '';
+          const modelLabel = u.model ? (u.model + planTag) : (u.available ? 'active' : 'no recent log');
+          let body = "";
+          if (!u.available) {
+            body = '<div class="small-muted">No recent local session log detected.</div>';
+          } else {
+            if (u.context_limit) {
+              const estPrefix = u.estimated ? "~" : "";
+              const ctxText = estPrefix + fmtTokens(u.context_used) + " / " + fmtTokens(u.context_limit) + " (" + Number(u.context_percent || 0).toFixed(1) + "%)";
+              body += renderMeter("Context window", ctxText, u.context_percent);
+            }
+            if (Array.isArray(u.quotas) && u.quotas.length > 0) {
+              for (const q of u.quotas) {
+                const resetNote = q.resets_at ? (" · resets " + fmtTime(q.resets_at)) : "";
+                body += renderMeter(q.label || "Usage limit", Number(q.used_percent || 0).toFixed(1) + "%" + resetNote, q.used_percent);
+              }
+            }
+            const stats = [];
+            if (Number(u.window_5h_tokens || 0) > 0) stats.push("5h: " + fmtTokens(u.window_5h_tokens) + " tok");
+            if (Number(u.window_7d_tokens || 0) > 0) stats.push("7d: " + fmtTokens(u.window_7d_tokens) + " tok");
+            if (Number(u.session_total_tokens || 0) > 0) stats.push("Session: " + fmtTokens(u.session_total_tokens) + " tok");
+            if (Number(u.recent_entries || 0) > 0) stats.push("Recent turns: " + u.recent_entries);
+            if (stats.length > 0) {
+              body += '<div class="small-muted mono">' + esc(stats.join("  |  ")) + '</div>';
+            }
+          }
+          return '<div class="usage-card">' +
+            '<div class="agent-head">' +
+              '<span class="agent-badge ' + agentClass(u.agent_id) + '">' + esc(u.label || u.agent_id) + '</span>' +
+              '<span class="small-muted mono">' + esc(modelLabel) + '</span>' +
+            '</div>' +
+            body +
+          '</div>';
+        }).join("");
+      }
+
       // Agents
       const agents = state.agents || [];
       const agentsRow = document.getElementById("agentsRow");
@@ -497,12 +714,17 @@ function buildWebviewHtml(webview) {
           const taskTag = a.current_task_id ? (" · Task #" + a.current_task_id) : "";
           const role = a.role ? ("Role: " + esc(a.role)) : "Role: general";
           const ws = a.workspace ? esc(a.workspace) : "";
+          const progressHtml = a.progress_note
+            ? '<div class="small-muted" style="color:var(--fg);">' + esc(a.progress_note) +
+              (a.progress_updated_at ? (' <span class="mono small-muted">(' + fmtTime(a.progress_updated_at) + ')</span>') : '') + '</div>'
+            : '';
           return '<div class="agent-card">' +
             '<div class="agent-head">' +
               '<span class="agent-badge ' + agentClass(a.agent_id) + '">' + esc(a.display_name || a.agent_id) + '</span>' +
               '<span class="state-tag ' + stCls + '">' + esc(a.status) + esc(taskTag) + '</span>' +
             '</div>' +
             '<div class="small-muted">' + role + '</div>' +
+            progressHtml +
             (ws ? '<div class="small-muted mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + ws + '">' + ws + '</div>' : '') +
           '</div>';
         }).join("");
@@ -518,15 +740,18 @@ function buildWebviewHtml(webview) {
         tasksList.innerHTML = tasks.map((t) => {
           const deps = (t.depends_on && t.depends_on.length) ? ('<span class="pill">deps: #' + t.depends_on.join(', #') + '</span>') : '';
           const waitDep = (t.status === "pending" && !t.ready) ? '<span class="pill st-blocked">waiting_deps</span>' : '';
+          const approveBtn = t.status === "review"
+            ? '<button class="approve" data-approve="' + t.id + '">Approve &amp; Unlock</button>'
+            : '';
           const resultHtml = t.result
-            ? '<details><summary>Result & artifacts</summary><div class="body-text">' + esc(t.result) + '</div>' +
+            ? '<details><summary>Result &amp; artifacts</summary><div class="body-text">' + esc(t.result) + '</div>' +
               ((t.artifacts && t.artifacts.length) ? '<div class="small-muted mono" style="margin-top:4px;">Files: ' + esc(t.artifacts.join(', ')) + '</div>' : '') +
               '</details>'
             : '';
           return '<div class="task-card">' +
             '<div class="task-top">' +
               '<span class="task-title">#' + t.id + ' ' + esc(t.title) + '</span>' +
-              '<span class="pill st-' + esc(t.status) + '">' + esc(t.status) + '</span>' +
+              '<div style="display:flex;gap:6px;align-items:center;">' + approveBtn + '<span class="pill st-' + esc(t.status) + '">' + esc(t.status) + '</span></div>' +
             '</div>' +
             '<div class="small-muted" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">' +
               '<span class="agent-badge ' + agentClass(t.created_by) + '" style="padding:0 6px;font-size:11px;">' + esc(t.created_by) + '</span>' +
@@ -535,7 +760,7 @@ function buildWebviewHtml(webview) {
               '<span class="pill">' + esc(t.priority) + '</span>' +
               deps + waitDep +
             '</div>' +
-            '<div class="body-text small-muted">' + esc(t.instructions).slice(0, 260) + (String(t.instructions || "").length > 260 ? "…" : "") + '</div>' +
+            '<div class="body-text small-muted">' + esc(t.instructions || "").slice(0, 260) + (String(t.instructions || "").length > 260 ? "…" : "") + '</div>' +
             resultHtml +
           '</div>';
         }).join("");
@@ -606,6 +831,16 @@ function buildWebviewHtml(webview) {
     document.getElementById("btnTerminal").addEventListener("click", () => vscode.postMessage({ type: "openTerminal" }));
     document.getElementById("btnClear").addEventListener("click", () => vscode.postMessage({ type: "clear" }));
     document.getElementById("btnStop").addEventListener("click", () => vscode.postMessage({ type: "stop" }));
+
+    document.addEventListener("click", (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest("button[data-approve]") : null;
+      if (btn) {
+        const taskId = Number(btn.getAttribute("data-approve"));
+        if (Number.isInteger(taskId) && taskId > 0) {
+          vscode.postMessage({ type: "approveTask", taskId });
+        }
+      }
+    });
 
     window.addEventListener("message", (event) => {
       if (event.data && event.data.type === "state") {
@@ -697,6 +932,11 @@ function activate(context) {
         } else if (msg.type === "clear") {
           await runBridgeCtl(["clear"]);
           const st = readLiveState();
+          pushStateToPanel(st);
+        } else if (msg.type === "approveTask" && Number.isInteger(msg.taskId)) {
+          await runBridgeCtl(["approve", String(msg.taskId)]);
+          const st = readLiveState();
+          updateStatusBar(st);
           pushStateToPanel(st);
         }
       },

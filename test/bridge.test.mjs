@@ -262,6 +262,87 @@ async function run() {
     const liveJsonAfterStop = JSON.parse(fs.readFileSync(liveStatePath, "utf8"));
     assert.equal(liveJsonAfterStop.session.active, false);
 
+    // 8. v1.1 improvements: session policy, compact list_tasks/bridge_status, auto-release locks on update_task,
+    //    read_messages desc order & include_all_agents, progress_note, usage reporting, and review alerts
+    const policySession = await gemini.call("bridge_session", {
+      action: "start",
+      goal: "v1.1 policy test",
+      workspace: "C:\\Repo",
+      policy: { git_commit_owner: "orchestrator", forbid_coauthored_by: true },
+    });
+    assert.equal(policySession.session.policy.git_commit_owner, "orchestrator");
+
+    await claude.call("register_agent", {
+      role: "implementer",
+      progress_note: "Building module A",
+      usage: { model: "claude-test", context_used: 120000, context_limit: 1000000, quota_used_percent: 32.5 },
+    });
+
+    const t3 = (
+      await gemini.call("delegate_task", {
+        to: "claude",
+        title: "Long instructions task",
+        instructions: "A".repeat(2000),
+      })
+    ).task;
+
+    // Compact mode by default omits giant instructions blob
+    const compactList = await gemini.call("list_tasks", { status: "active" });
+    const t3Compact = compactList.tasks.find((t) => t.id === t3.id);
+    assert.ok(t3Compact, "t3 should appear in compact list");
+    assert.equal(t3Compact.instructions, undefined, "compact mode should omit full instructions");
+
+    // Full mode still works when requested
+    const fullList = await gemini.call("list_tasks", { status: "active", compact: false });
+    const t3Full = fullList.tasks.find((t) => t.id === t3.id);
+    assert.equal(t3Full.instructions.length, 2000);
+
+    // Claiming task attaches session_policy automatically
+    const c3 = await claude.call("claim_task", { task_id: t3.id });
+    assert.equal(c3.ok, true);
+    assert.equal(c3.session_policy.forbid_coauthored_by, true);
+
+    // Lock bound to task_id is auto-released when task moves to review/completed
+    const lockTask = await claude.call("file_lock", {
+      action: "acquire",
+      file_path: "C:\\Repo\\src\\locked.ts",
+      task_id: t3.id,
+      reason: "editing",
+    });
+    assert.equal(lockTask.ok, true);
+
+    const rev3 = await claude.call("update_task", {
+      task_id: t3.id,
+      status: "review",
+      note: "Ready for review",
+    });
+    assert.equal(rev3.ok, true);
+    assert.equal(rev3.released_locks, 1, "Task-bound file lock should auto-release on review");
+
+    const statusWithAlert = await gemini.call("bridge_status", { include_usage: true });
+    assert.ok(
+      statusWithAlert.alerts.some((a) => a.kind === "review_waiting" && a.task_id === t3.id),
+      "bridge_status should surface review_waiting alert"
+    );
+    const claudeUsage = statusWithAlert.usage.tools.find((u) => u.agent_id === "claude");
+    assert.equal(claudeUsage.context_used, 120000);
+    assert.equal(claudeUsage.quotas[0].used_percent, 32.5);
+
+    // Peer-to-peer message visibility for orchestrator + newest-first history ordering
+    await claude.call("send_message", { to: "codex", subject: "P2P", body: "Direct handoff" });
+    const allMsgsDesc = await gemini.call("read_messages", {
+      unread_only: false,
+      include_all_agents: true,
+      limit: 5,
+    });
+    assert.ok(allMsgsDesc.messages.some((m) => m.subject === "P2P"), "Orchestrator should see peer-to-peer messages when include_all_agents=true");
+    if (allMsgsDesc.messages.length >= 2) {
+      assert.ok(allMsgsDesc.messages[0].id > allMsgsDesc.messages[1].id, "History read should default to newest first (desc)");
+    }
+
+    // Cleanup stop
+    await gemini.call("bridge_session", { action: "stop" });
+
     console.log("PASS: All multi-agent MCP bridge integration tests passed!");
   } finally {
     await Promise.allSettled([

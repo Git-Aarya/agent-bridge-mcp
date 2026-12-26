@@ -1,6 +1,6 @@
 {
   "name": "agent-bridge-mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Global, on-demand MCP bridge + auto-opening IDE editor-tab dashboard connecting Claude Code, Gemini (Antigravity), and Codex across any project.",
   "type": "module",
   "main": "server.mjs",
