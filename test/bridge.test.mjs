@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { collectClaudeUsage, collectGeminiUsage, parseAgyUsageJson } from "../usage.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -21,6 +23,7 @@ async function spawnAgent(agentId) {
       ...process.env,
       BRIDGE_AGENT_ID: agentId,
       BRIDGE_DB_PATH: testDb,
+      BRIDGE_SKIP_LIVE_CLI: "1",
     },
     stderr: "pipe",
   });
@@ -339,6 +342,75 @@ async function run() {
     if (allMsgsDesc.messages.length >= 2) {
       assert.ok(allMsgsDesc.messages[0].id > allMsgsDesc.messages[1].id, "History read should default to newest first (desc)");
     }
+
+    // 9. Official quota parsers: Antigravity `agy usage --json` & Claude Code `statusLine`
+    const sampleAgyJson = JSON.stringify({
+      status: "SUCCESS",
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.21, reset_time: "2027-01-01T23:54:26Z" },
+                { id: "gemini-5h", window: "5h", remaining_fraction: 0.64, reset_time: "2026-12-27T04:56:20Z" },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    const agyParsed = parseAgyUsageJson(sampleAgyJson);
+    assert.equal(agyParsed.quotas.length, 2);
+    assert.equal(agyParsed.quotas[0].label, "5h limit");
+    assert.equal(agyParsed.quotas[0].used_percent, 36);
+    assert.equal(agyParsed.quotas[0].remaining_percent, 64);
+    assert.equal(agyParsed.quotas[1].label, "7d limit");
+    assert.equal(agyParsed.quotas[1].used_percent, 79);
+    assert.equal(agyParsed.quotas[1].remaining_percent, 21);
+
+    const isolatedDataDir = path.join(tmpDir, "usage-data");
+    fs.mkdirSync(isolatedDataDir, { recursive: true });
+    fs.writeFileSync(path.join(isolatedDataDir, "gemini-usage.json"), JSON.stringify(agyParsed), "utf8");
+    const geminiUsage = collectGeminiUsage({
+      geminiDir: path.join(tmpDir, "no-gemini"),
+      dataDir: isolatedDataDir,
+      skipLiveCli: true,
+    });
+    assert.equal(geminiUsage.available, true);
+    assert.equal(geminiUsage.quotas[0].used_percent, 36);
+    assert.equal(geminiUsage.quotas[0].remaining_percent, 64);
+
+    const statusLineScript = path.resolve(__dirname, "..", "claude-statusline.mjs");
+    const claudeOut = path.join(isolatedDataDir, "claude-usage.json");
+    const statusOut = execFileSync(process.execPath, ["--no-warnings", statusLineScript], {
+      input: JSON.stringify({
+        model: { display_name: "Claude Opus" },
+        context_window: {
+          context_window_size: 1000000,
+          used_percentage: 28.4,
+          current_usage: { input_tokens: 100000, cache_read_input_tokens: 184000 },
+        },
+        rate_limits: {
+          five_hour: { used_percentage: 10.0, resets_at: 1798350000 },
+          seven_day: { used_percentage: 4.5, resets_at: 1798900000 },
+        },
+      }),
+      env: { ...process.env, BRIDGE_USAGE_OUT: claudeOut },
+      encoding: "utf8",
+    });
+    assert.match(statusOut, /Claude Opus/);
+    assert.match(statusOut, /5h 10%/);
+    const claudeParsed = collectClaudeUsage({
+      claudeDir: path.join(tmpDir, "no-claude"),
+      dataDir: isolatedDataDir,
+    });
+    assert.equal(claudeParsed.source, "claude_statusline");
+    assert.equal(claudeParsed.quotas.length, 2);
+    assert.equal(claudeParsed.quotas[0].used_percent, 10);
+    assert.equal(claudeParsed.quotas[0].remaining_percent, 90);
+    assert.equal(claudeParsed.quotas[1].used_percent, 4.5);
 
     // Cleanup stop
     await gemini.call("bridge_session", { action: "stop" });

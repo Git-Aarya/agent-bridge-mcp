@@ -1,10 +1,67 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFile, execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const BRIDGE_DATA_DIR = path.join(__dirname, "data");
 
 const TAIL_BYTES = 262_144; // 256 KB tail read keeps parsing < 5ms even on large transcripts
 const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+const AGY_CACHE_TTL_MS = 60_000;
+
+let agyRefreshInFlight = false;
+
+function round1(n) {
+  return Math.round(Number(n) * 10) / 10;
+}
+
+function normalizeQuota(q) {
+  if (!q || !Number.isFinite(Number(q.used_percent))) return null;
+  const used = Math.max(0, Math.min(100, round1(q.used_percent)));
+  const remaining = Number.isFinite(Number(q.remaining_percent))
+    ? Math.max(0, Math.min(100, round1(q.remaining_percent)))
+    : Math.max(0, Math.min(100, round1(100 - used)));
+  return {
+    label: q.label || "Usage limit",
+    used_percent: used,
+    remaining_percent: remaining,
+    resets_at: q.resets_at || null,
+  };
+}
+
+function writeJsonAtomic(filePath, obj) {
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmp = `${filePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), "utf8");
+    try {
+      fs.renameSync(tmp, filePath);
+    } catch {
+      fs.writeFileSync(filePath, JSON.stringify(obj, null, 2), "utf8");
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+function readJsonFile(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, "utf8");
+    return raw.trim() ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
 
 function readTailText(filePath, maxBytes = TAIL_BYTES) {
   try {
@@ -75,6 +132,135 @@ function inferClaudeContextWindow(model) {
     return 1_000_000;
   }
   return 200_000;
+}
+
+export function findAgyBinary() {
+  if (process.env.AGY_BIN && fs.existsSync(process.env.AGY_BIN)) {
+    return process.env.AGY_BIN;
+  }
+  const home = os.homedir();
+  const candidates = process.platform === "win32"
+    ? [
+        path.join(home, ".gemini", "bin", "agy.exe"),
+        path.join(home, ".gemini", "bin", "agy.cmd"),
+        path.join(home, ".local", "bin", "agy.exe"),
+      ]
+    : [
+        path.join(home, ".gemini", "bin", "agy"),
+        path.join(home, ".local", "bin", "agy"),
+        "/usr/local/bin/agy",
+      ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
+export function parseAgyUsageJson(rawText) {
+  const text = String(rawText || "").trim();
+  if (!text) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // Handle any leading non-JSON lines if present
+    const start = text.indexOf("{");
+    if (start < 0) return null;
+    try {
+      parsed = JSON.parse(text.slice(start));
+    } catch {
+      return null;
+    }
+  }
+
+  const groups = parsed?.command?.data?.groups;
+  if (!Array.isArray(groups) || groups.length === 0) return null;
+
+  const geminiGroup =
+    groups.find((g) => /gemini/i.test(String(g?.name || ""))) ||
+    groups[0];
+  const buckets = Array.isArray(geminiGroup?.buckets) ? geminiGroup.buckets : [];
+
+  const quotas = [];
+  for (const b of buckets) {
+    if (!b || b.disabled) continue;
+    const remFrac = Number(b.remaining_fraction);
+    if (!Number.isFinite(remFrac)) continue;
+    const remPct = Math.max(0, Math.min(100, round1(remFrac * 100)));
+    const usedPct = Math.max(0, Math.min(100, round1((1 - remFrac) * 100)));
+    const win = String(b.window || "").toLowerCase();
+    const label =
+      win === "5h"
+        ? "5h limit"
+        : win === "weekly" || win === "7d"
+          ? "7d limit"
+          : (b.name || "Usage limit").replace(/\s+Remaining$/i, "");
+    quotas.push({
+      label,
+      used_percent: usedPct,
+      remaining_percent: remPct,
+      resets_at: b.reset_time || null,
+      window: win,
+    });
+  }
+
+  // Order 5h first, then weekly/7d, then anything else
+  const order = { "5h": 0, weekly: 1, "7d": 1 };
+  quotas.sort((a, b) => (order[a.window] ?? 9) - (order[b.window] ?? 9));
+
+  return {
+    updated_at: new Date().toISOString(),
+    source: "agy_cli",
+    model: geminiGroup?.name || "Gemini Models",
+    quotas: quotas.map(({ label, used_percent, remaining_percent, resets_at }) => ({
+      label,
+      used_percent,
+      remaining_percent,
+      resets_at,
+    })),
+  };
+}
+
+function refreshAgyUsageCacheSync(agyBin, cachePath) {
+  try {
+    const out = execFileSync(agyBin, ["usage", "--json"], {
+      encoding: "utf8",
+      timeout: 6000,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const parsed = parseAgyUsageJson(out);
+    if (parsed && parsed.quotas.length > 0) {
+      writeJsonAtomic(cachePath, parsed);
+      return parsed;
+    }
+  } catch {
+    // non-fatal: keep existing cache if available
+  }
+  return null;
+}
+
+function triggerAgyUsageRefreshAsync(agyBin, cachePath) {
+  if (agyRefreshInFlight) return;
+  agyRefreshInFlight = true;
+  try {
+    const child = execFile(
+      agyBin,
+      ["usage", "--json"],
+      { encoding: "utf8", timeout: 6000, windowsHide: true },
+      (err, stdout) => {
+        agyRefreshInFlight = false;
+        if (err || !stdout) return;
+        const parsed = parseAgyUsageJson(stdout);
+        if (parsed && parsed.quotas.length > 0) {
+          writeJsonAtomic(cachePath, parsed);
+        }
+      }
+    );
+    child.unref?.();
+  } catch {
+    agyRefreshInFlight = false;
+  }
 }
 
 export function collectCodexUsage({ codexDir = path.join(os.homedir(), ".codex") } = {}) {
@@ -150,20 +336,22 @@ export function collectCodexUsage({ codexDir = path.join(os.homedir(), ".codex")
   if (rl.primary && typeof rl.primary.used_percent === "number") {
     const mins = Number(rl.primary.window_minutes || 300);
     const label = mins >= 1440 ? `${Math.round(mins / 1440)}d limit` : `${Math.round(mins / 60)}h limit`;
-    quotas.push({
+    const q = normalizeQuota({
       label,
-      used_percent: Math.round(rl.primary.used_percent * 10) / 10,
+      used_percent: rl.primary.used_percent,
       resets_at: rl.primary.resets_at ? new Date(Number(rl.primary.resets_at) * 1000).toISOString() : null,
     });
+    if (q) quotas.push(q);
   }
   if (rl.secondary && typeof rl.secondary.used_percent === "number") {
     const mins = Number(rl.secondary.window_minutes || 10080);
     const label = mins >= 1440 ? `${Math.round(mins / 1440)}d limit` : `${Math.round(mins / 60)}h limit`;
-    quotas.push({
+    const q = normalizeQuota({
       label,
-      used_percent: Math.round(rl.secondary.used_percent * 10) / 10,
+      used_percent: rl.secondary.used_percent,
       resets_at: rl.secondary.resets_at ? new Date(Number(rl.secondary.resets_at) * 1000).toISOString() : null,
     });
+    if (q) quotas.push(q);
   }
 
   return {
@@ -184,7 +372,11 @@ export function collectCodexUsage({ codexDir = path.join(os.homedir(), ".codex")
   };
 }
 
-export function collectClaudeUsage({ claudeDir = path.join(os.homedir(), ".claude") } = {}) {
+export function collectClaudeUsage({
+  claudeDir = path.join(os.homedir(), ".claude"),
+  dataDir = BRIDGE_DATA_DIR,
+} = {}) {
+  const statusLineData = readJsonFile(path.join(dataDir, "claude-usage.json"));
   const projectsDir = path.join(claudeDir, "projects");
   const files = collectRecentFiles(projectsDir, {
     ext: ".jsonl",
@@ -193,7 +385,7 @@ export function collectClaudeUsage({ claudeDir = path.join(os.homedir(), ".claud
     maxAgeMs: SEVEN_DAYS_MS,
   });
 
-  if (files.length === 0) {
+  if (files.length === 0 && !statusLineData) {
     return {
       agent_id: "claude",
       label: "Claude Code",
@@ -260,7 +452,7 @@ export function collectClaudeUsage({ claudeDir = path.join(os.homedir(), ".claud
     }
   }
 
-  if (!latestTimestamp && window7dTokens === 0) {
+  if (!latestTimestamp && window7dTokens === 0 && !statusLineData) {
     return {
       agent_id: "claude",
       label: "Claude Code",
@@ -269,33 +461,79 @@ export function collectClaudeUsage({ claudeDir = path.join(os.homedir(), ".claud
     };
   }
 
-  const contextLimit = inferClaudeContextWindow(latestModel);
-  const contextPercent =
+  let contextLimit = inferClaudeContextWindow(latestModel);
+  let contextUsed = latestContextUsed;
+  let contextPercent =
     contextLimit > 0
-      ? Math.min(100, Math.round((latestContextUsed / contextLimit) * 1000) / 10)
+      ? Math.min(100, Math.round((contextUsed / contextLimit) * 1000) / 10)
       : null;
+  let quotas = [];
+  let model = latestModel || "claude";
+  let source = "local_log";
+  let updatedAt = latestTimestamp || (files[0] ? new Date(files[0].mtimeMs).toISOString() : null);
+
+  if (statusLineData) {
+    if (statusLineData.model) model = statusLineData.model;
+    if (Number.isFinite(Number(statusLineData.context_limit)) && Number(statusLineData.context_limit) > 0) {
+      contextLimit = Number(statusLineData.context_limit);
+    }
+    if (Number.isFinite(Number(statusLineData.context_used)) && Number(statusLineData.context_used) >= 0) {
+      contextUsed = Number(statusLineData.context_used);
+    }
+    if (Number.isFinite(Number(statusLineData.context_percent))) {
+      contextPercent = Math.min(100, Math.round(Number(statusLineData.context_percent) * 10) / 10);
+    }
+    if (Array.isArray(statusLineData.quotas) && statusLineData.quotas.length > 0) {
+      quotas = statusLineData.quotas.map(normalizeQuota).filter(Boolean);
+    }
+    if (statusLineData.updated_at) updatedAt = statusLineData.updated_at;
+    source = "claude_statusline";
+  }
 
   return {
     agent_id: "claude",
     label: "Claude Code",
-    source: "local_log",
+    source,
     available: true,
-    model: latestModel || "claude",
+    model,
     plan: "",
-    context_used: latestContextUsed,
+    context_used: contextUsed,
     context_limit: contextLimit,
     context_percent: contextPercent,
     window_5h_tokens: window5hTokens,
     window_5h_output_tokens: window5hOutput,
     window_7d_tokens: window7dTokens,
-    quotas: [],
-    updated_at: latestTimestamp || new Date(files[0].mtimeMs).toISOString(),
+    quotas,
+    updated_at: updatedAt,
   };
 }
 
 export function collectGeminiUsage({
   geminiDir = path.join(os.homedir(), ".gemini", "antigravity", "brain"),
+  dataDir = BRIDGE_DATA_DIR,
+  agyBin = undefined,
+  skipLiveCli = process.env.BRIDGE_SKIP_LIVE_CLI === "1",
+  allowSyncCli = false,
+  forceRefresh = false,
+  cacheTtlMs = AGY_CACHE_TTL_MS,
 } = {}) {
+  const cachePath = path.join(dataDir, "gemini-usage.json");
+  let reportedFile = readJsonFile(cachePath);
+
+  if (!skipLiveCli) {
+    const resolvedAgy = agyBin !== undefined ? agyBin : findAgyBinary();
+    if (resolvedAgy) {
+      const updatedMs = reportedFile?.updated_at ? Date.parse(reportedFile.updated_at) : 0;
+      const isStale = !reportedFile || !Number.isFinite(updatedMs) || Date.now() - updatedMs >= cacheTtlMs;
+      if (forceRefresh || (allowSyncCli && isStale)) {
+        const fresh = refreshAgyUsageCacheSync(resolvedAgy, cachePath);
+        if (fresh) reportedFile = fresh;
+      } else if (isStale) {
+        triggerAgyUsageRefreshAsync(resolvedAgy, cachePath);
+      }
+    }
+  }
+
   const files = collectRecentFiles(geminiDir, {
     ext: ".jsonl",
     maxDepth: 4,
@@ -303,7 +541,7 @@ export function collectGeminiUsage({
     maxAgeMs: SEVEN_DAYS_MS,
   }).filter((f) => path.basename(f.path) === "transcript.jsonl");
 
-  if (files.length === 0) {
+  if (files.length === 0 && !reportedFile) {
     return {
       agent_id: "gemini",
       label: "Gemini (Antigravity)",
@@ -312,34 +550,45 @@ export function collectGeminiUsage({
     };
   }
 
-  const newest = files[0];
-  let estimatedTokens = Math.round(newest.size / 4);
+  let estimatedTokens = 0;
   let turnCount = 0;
-  try {
-    const tail = readTailText(newest.path, TAIL_BYTES);
-    const lines = tail.split(/\r?\n/).filter((l) => l.trim().length > 0);
-    turnCount = lines.length;
-  } catch {
-    // ignore
+  let updatedAt = null;
+  if (files.length > 0) {
+    const newest = files[0];
+    estimatedTokens = Math.round(newest.size / 4);
+    updatedAt = new Date(newest.mtimeMs).toISOString();
+    try {
+      const tail = readTailText(newest.path, TAIL_BYTES);
+      const lines = tail.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      turnCount = lines.length;
+    } catch {
+      // ignore
+    }
   }
 
-  const contextLimit = 1_000_000;
-  const contextPercent = Math.min(100, Math.round((estimatedTokens / contextLimit) * 1000) / 10);
+  const contextLimit = Number(reportedFile?.context_limit || 1_000_000);
+  const contextUsed = Number.isFinite(Number(reportedFile?.context_used))
+    ? Number(reportedFile.context_used)
+    : estimatedTokens;
+  const contextPercent = Math.min(100, Math.round((contextUsed / contextLimit) * 1000) / 10);
+  const quotas = Array.isArray(reportedFile?.quotas)
+    ? reportedFile.quotas.map(normalizeQuota).filter(Boolean)
+    : [];
 
   return {
     agent_id: "gemini",
     label: "Gemini (Antigravity)",
-    source: "local_transcript_est",
+    source: reportedFile ? (reportedFile.source || "agy_cli") : "local_transcript_est",
     available: true,
-    model: "gemini",
-    plan: "",
-    context_used: estimatedTokens,
+    model: reportedFile?.model || "gemini",
+    plan: reportedFile?.plan || "",
+    context_used: contextUsed,
     context_limit: contextLimit,
     context_percent: contextPercent,
-    estimated: true,
+    estimated: !Number.isFinite(Number(reportedFile?.context_used)),
     recent_entries: turnCount,
-    quotas: [],
-    updated_at: new Date(newest.mtimeMs).toISOString(),
+    quotas,
+    updated_at: reportedFile?.updated_at || updatedAt,
   };
 }
 
@@ -367,24 +616,23 @@ function mergeReportedUsage(localEntry, agentSessions = []) {
     );
   }
   if (Array.isArray(reported.quotas) && reported.quotas.length > 0) {
-    merged.quotas = reported.quotas;
+    merged.quotas = reported.quotas.map(normalizeQuota).filter(Boolean);
   } else if (Number.isFinite(Number(reported.quota_used_percent))) {
-    merged.quotas = [
-      {
-        label: reported.quota_label || "Usage limit",
-        used_percent: Math.round(Number(reported.quota_used_percent) * 10) / 10,
-        resets_at: reported.quota_resets_at || null,
-      },
-    ];
+    const q = normalizeQuota({
+      label: reported.quota_label || "Usage limit",
+      used_percent: reported.quota_used_percent,
+      resets_at: reported.quota_resets_at || null,
+    });
+    if (q) merged.quotas = [q];
   }
   merged.source = localEntry.source === "none" ? "agent_reported" : `${localEntry.source}+reported`;
   return merged;
 }
 
-export function collectAllUsage(agentSessions = [], dirs = {}) {
-  const claude = mergeReportedUsage(collectClaudeUsage(dirs), agentSessions);
-  const codex = mergeReportedUsage(collectCodexUsage(dirs), agentSessions);
-  const gemini = mergeReportedUsage(collectGeminiUsage(dirs), agentSessions);
+export function collectAllUsage(agentSessions = [], options = {}) {
+  const claude = mergeReportedUsage(collectClaudeUsage(options), agentSessions);
+  const codex = mergeReportedUsage(collectCodexUsage(options), agentSessions);
+  const gemini = mergeReportedUsage(collectGeminiUsage(options), agentSessions);
   return {
     collected_at: new Date().toISOString(),
     tools: [claude, codex, gemini],

@@ -326,8 +326,11 @@ function configureGemini() {
 
 function configureClaude() {
   const claudeJson = path.join(HOME, ".claude.json");
+  const claudeSettings = path.join(HOME, ".claude", "settings.json");
   const claudeMd = path.join(HOME, ".claude", "CLAUDE.md");
   const claudeCmd = path.join(HOME, ".claude", "commands", "bridge.md");
+  const statusLineScript = path.join(REPO_DIR, "claude-statusline.mjs").replace(/\\/g, "/");
+  const statusLineCmd = `node --no-warnings ${statusLineScript}`;
 
   if (UNINSTALL) {
     if (fs.existsSync(claudeJson)) {
@@ -337,6 +340,15 @@ function configureClaude() {
         backupFile(claudeJson);
         writeAtomic(claudeJson, JSON.stringify(d, null, 2) + "\n");
         log(`Removed agent_bridge from ${claudeJson}`);
+      }
+    }
+    if (fs.existsSync(claudeSettings)) {
+      const s = readJsonSafe(claudeSettings, {});
+      if (String(s?.statusLine?.command || "").includes("claude-statusline.mjs")) {
+        delete s.statusLine;
+        backupFile(claudeSettings);
+        writeAtomic(claudeSettings, JSON.stringify(s, null, 2) + "\n");
+        log(`Removed Agent Bridge statusLine from ${claudeSettings}`);
       }
     }
     if (removeFencedBlock(claudeMd)) log(`Removed bridge policy from ${claudeMd}`);
@@ -358,6 +370,16 @@ function configureClaude() {
   backupFile(claudeJson);
   writeAtomic(claudeJson, JSON.stringify(d, null, 2) + "\n");
   log(`Configured Claude Code MCP in ${claudeJson}`);
+
+  const s = readJsonSafe(claudeSettings, {});
+  if (!s.statusLine || String(s?.statusLine?.command || "").includes("claude-statusline.mjs")) {
+    s.statusLine = { type: "command", command: statusLineCmd };
+    backupFile(claudeSettings);
+    writeAtomic(claudeSettings, JSON.stringify(s, null, 2) + "\n");
+    log(`Configured Claude Code statusLine telemetry in ${claudeSettings}`);
+  } else {
+    log(`Preserved existing custom statusLine in ${claudeSettings}`);
+  }
 
   upsertFencedBlock(claudeMd, makeGlobalRule("`/bridge`"));
   log(`Installed dormant-by-default rule in ${claudeMd}`);

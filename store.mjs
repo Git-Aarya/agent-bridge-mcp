@@ -1621,7 +1621,7 @@ export class BridgeStore {
     return alerts;
   }
 
-  writeLiveState() {
+  writeLiveState({ allowSyncCli = false, forceRefresh = false } = {}) {
     if (!this.liveStatePath) return;
     try {
       const session = this.getBridgeSession();
@@ -1629,7 +1629,7 @@ export class BridgeStore {
       const tasks = this.listTasks({ allChannels: true, compact: false, limit: 40 });
       const locks = this.listFileLocks();
       const alerts = this.computeAlerts(agents, tasks);
-      const usage = collectAllUsage(agents);
+      const usage = collectAllUsage(agents, { allowSyncCli, forceRefresh });
       const recentMessages = this.db
         .prepare("SELECT * FROM messages ORDER BY id DESC LIMIT 40")
         .all()
@@ -1680,7 +1680,15 @@ export class BridgeStore {
 
   // -------------------- Snapshot --------------------
 
-  getSnapshot({ agentId, channel = "default", allChannels = false, compact = true, includeUsage = false }) {
+  getSnapshot({
+    agentId,
+    channel = "default",
+    allChannels = false,
+    compact = true,
+    includeUsage = false,
+    allowSyncCli = false,
+    forceRefresh = false,
+  }) {
     const normAgent = normalizeAgentId(agentId);
     const session = this.getBridgeSession();
     const agents = this.listAgents({ includeOffline: false });
@@ -1709,7 +1717,7 @@ export class BridgeStore {
       alerts,
     };
     if (includeUsage) {
-      snapshot.usage = collectAllUsage(agents);
+      snapshot.usage = collectAllUsage(agents, { allowSyncCli, forceRefresh });
     }
     return snapshot;
   }

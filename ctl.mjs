@@ -33,15 +33,24 @@ try {
       console.log(JSON.stringify(res, null, 2));
     }
   } else if (cmd === "usage") {
+    const forceRefresh = rest.includes("--refresh") || rest.includes("-f");
     const agents = store.listAgents({ includeOffline: false });
-    console.log(JSON.stringify(collectAllUsage(agents), null, 2));
+    console.log(JSON.stringify(collectAllUsage(agents, { allowSyncCli: true, forceRefresh }), null, 2));
   } else if (cmd === "sync") {
-    store.writeLiveState();
+    const forceRefresh = rest.includes("--refresh") || rest.includes("-f");
+    store.writeLiveState({ allowSyncCli: true, forceRefresh });
     console.log(JSON.stringify({ ok: true, session: store.getBridgeSession() }, null, 2));
   } else if (cmd === "status") {
+    const forceRefresh = rest.includes("--refresh") || rest.includes("-f");
     console.log(
       JSON.stringify(
-        store.getSnapshot({ agentId: "user", allChannels: true, includeUsage: true }),
+        store.getSnapshot({
+          agentId: "user",
+          allChannels: true,
+          includeUsage: true,
+          allowSyncCli: true,
+          forceRefresh,
+        }),
         null,
         2
       )

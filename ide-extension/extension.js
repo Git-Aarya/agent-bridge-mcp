@@ -569,6 +569,21 @@ function buildWebviewHtml(webview) {
       try { return new Date(iso).toLocaleTimeString(); } catch { return iso; }
     }
 
+    function fmtReset(iso) {
+      if (!iso) return "";
+      try {
+        const d = new Date(iso);
+        const diffMs = d.getTime() - Date.now();
+        if (diffMs > 20 * 3600 * 1000) {
+          return d.toLocaleDateString([], { month: "short", day: "numeric" }) + " " +
+            d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+        }
+        return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      } catch {
+        return iso;
+      }
+    }
+
     function fmtTokens(n) {
       const v = Number(n || 0);
       if (!Number.isFinite(v)) return "0";
@@ -680,9 +695,19 @@ function buildWebviewHtml(webview) {
             }
             if (Array.isArray(u.quotas) && u.quotas.length > 0) {
               for (const q of u.quotas) {
-                const resetNote = q.resets_at ? (" · resets " + fmtTime(q.resets_at)) : "";
-                body += renderMeter(q.label || "Usage limit", Number(q.used_percent || 0).toFixed(1) + "%" + resetNote, q.used_percent);
+                const used = Number(q.used_percent || 0);
+                const rem = Number.isFinite(Number(q.remaining_percent))
+                  ? Number(q.remaining_percent)
+                  : Math.max(0, 100 - used);
+                const resetNote = q.resets_at ? (" · resets " + fmtReset(q.resets_at)) : "";
+                body += renderMeter(
+                  q.label || "Usage limit",
+                  used.toFixed(1) + "% used (" + rem.toFixed(0) + "% left)" + resetNote,
+                  used
+                );
               }
+            } else if (u.agent_id === "claude") {
+              body += '<div class="small-muted">5h/7d % syncs automatically via Claude statusLine on CLI turns.</div>';
             }
             const stats = [];
             if (Number(u.window_5h_tokens || 0) > 0) stats.push("5h: " + fmtTokens(u.window_5h_tokens) + " tok");
@@ -920,7 +945,7 @@ function activate(context) {
           await runBridgeCtl(["sync"]);
           pushStateToPanel(readLiveState());
         } else if (msg.type === "refresh") {
-          await runBridgeCtl(["sync"]);
+          await runBridgeCtl(["sync", "--refresh"]);
           pushStateToPanel(readLiveState());
         } else if (msg.type === "openTerminal") {
           openTerminalInEditorTab({ preserveFocus: false });
@@ -1028,6 +1053,20 @@ function activate(context) {
     }
   }
 
+  let usageSyncTimer = null;
+  function scheduleUsageSync() {
+    if (usageSyncTimer) return;
+    usageSyncTimer = setTimeout(async () => {
+      usageSyncTimer = null;
+      await runBridgeCtl(["sync"]);
+      const st = readLiveState();
+      if (st) {
+        updateStatusBar(st);
+        pushStateToPanel(st);
+      }
+    }, 600);
+  }
+
   function setupWatcher() {
     const dataDir = path.join(getConfig().bridgeDir, "data");
     try {
@@ -1035,6 +1074,8 @@ function activate(context) {
       fsWatcher = fs.watch(dataDir, (_eventType, filename) => {
         if (!filename || filename === "live-state.json") {
           setTimeout(checkLiveState, 80);
+        } else if (filename === "claude-usage.json" || filename === "gemini-usage.json") {
+          scheduleUsageSync();
         }
       });
       fsWatcher.on("error", () => {
@@ -1049,9 +1090,19 @@ function activate(context) {
 
   // Reliable lightweight fallback poller (handles Windows atomic rename edge cases)
   const pollTimer = setInterval(checkLiveState, 750);
+  // Refresh live AI quota bars every 60s only while the dashboard panel is open and visible
+  const usageRefreshTimer = setInterval(async () => {
+    if (panel && panel.visible) {
+      await runBridgeCtl(["sync"]);
+      const st = readLiveState();
+      if (st) pushStateToPanel(st);
+    }
+  }, 60_000);
   context.subscriptions.push({
     dispose: () => {
       clearInterval(pollTimer);
+      clearInterval(usageRefreshTimer);
+      if (usageSyncTimer) clearTimeout(usageSyncTimer);
       try {
         fsWatcher?.close();
       } catch {
