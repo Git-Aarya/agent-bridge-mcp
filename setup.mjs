@@ -330,7 +330,8 @@ function configureClaude() {
   const claudeMd = path.join(HOME, ".claude", "CLAUDE.md");
   const claudeCmd = path.join(HOME, ".claude", "commands", "bridge.md");
   const statusLineScript = path.join(REPO_DIR, "claude-statusline.mjs").replace(/\\/g, "/");
-  const statusLineCmd = `node --no-warnings ${statusLineScript}`;
+  // Plain `node` first: PowerShell would treat a leading quoted path as a string, not a command.
+  const statusLineCmd = `node --no-warnings "${statusLineScript}"`;
 
   if (UNINSTALL) {
     if (fs.existsSync(claudeJson)) {

@@ -6,23 +6,39 @@ import { fileURLToPath } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const BRIDGE_DATA_DIR = path.join(__dirname, "data");
+const BRIDGE_DATA_DIR = process.env.BRIDGE_USAGE_DIR || path.join(__dirname, "data");
 
 const TAIL_BYTES = 262_144; // 256 KB tail read keeps parsing < 5ms even on large transcripts
 const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const AGY_CACHE_TTL_MS = 60_000;
+// Claude Code's docs warn that its plan-limit lookup is itself rate limited, so ask rarely.
+const CLAUDE_USAGE_TTL_MS = 5 * 60_000;
+const CLAUDE_USAGE_FORCE_GAP_MS = 10_000;
+const CLAUDE_USAGE_TIMEOUT_MS = 8_000;
+// The structured `/usage` report is documented from Agent SDK v0.3.273 on, taken here as
+// Claude Code 2.1.273. Older builds are skipped: they could send "/usage" to the model.
+const CLAUDE_USAGE_MIN_VERSION = "2.1.273";
+const CLAUDE_USAGE_ARGS = [
+  "-p", "/usage",
+  "--output-format", "stream-json", "--verbose",
+  // No user hooks, MCP servers (this bridge included), tools, or saved session.
+  "--safe-mode", "--strict-mcp-config", "--setting-sources", "", "--tools", "",
+  "--no-session-persistence",
+  "--max-budget-usd", "0.01",
+];
 
 let agyRefreshInFlight = false;
+let claudeRefreshInFlight = false;
 
 function round1(n) {
   return Math.round(Number(n) * 10) / 10;
 }
 
 function normalizeQuota(q) {
-  if (!q || !Number.isFinite(Number(q.used_percent))) return null;
+  if (q?.used_percent == null || !Number.isFinite(Number(q.used_percent))) return null;
   const used = Math.max(0, Math.min(100, round1(q.used_percent)));
-  const remaining = Number.isFinite(Number(q.remaining_percent))
+  const remaining = q.remaining_percent != null && Number.isFinite(Number(q.remaining_percent))
     ? Math.max(0, Math.min(100, round1(q.remaining_percent)))
     : Math.max(0, Math.min(100, round1(100 - used)));
   return {
@@ -31,6 +47,29 @@ function normalizeQuota(q) {
     remaining_percent: remaining,
     resets_at: q.resets_at || null,
   };
+}
+
+/** Normalized quotas whose window has not reset yet; a passed reset makes the reading meaningless. */
+export function liveQuotas(quotas, now = Date.now()) {
+  if (!Array.isArray(quotas)) return [];
+  return quotas
+    .map(normalizeQuota)
+    .filter((q) => q && !(q.resets_at && Date.parse(q.resets_at) <= now));
+}
+
+/** Quotas plus where and when they were read. Without a live quota there is nothing to date. */
+function quotaFields(quotas, updatedAt, source) {
+  const live = liveQuotas(quotas);
+  return {
+    quotas: live,
+    quotas_updated_at: live.length > 0 ? updatedAt || null : null,
+    quotas_source: live.length > 0 ? source : null,
+  };
+}
+
+function pastMs(iso) {
+  const ms = Date.parse(iso || "");
+  return Number.isFinite(ms) && ms <= Date.now() ? ms : 0;
 }
 
 function writeJsonAtomic(filePath, obj) {
@@ -263,6 +302,149 @@ function triggerAgyUsageRefreshAsync(agyBin, cachePath) {
   }
 }
 
+function compareVersions(a, b) {
+  const pa = String(a).split(".").map(Number);
+  const pb = String(b).split(".").map(Number);
+  for (let i = 0; i < 3; i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+/**
+ * A Claude Code program that can produce the structured `/usage` report: the newest one bundled
+ * with an IDE extension, else the terminal install.
+ */
+export function findClaudeBinary({ home = os.homedir() } = {}) {
+  if (process.env.CLAUDE_BIN && fs.existsSync(process.env.CLAUDE_BIN)) {
+    return process.env.CLAUDE_BIN;
+  }
+  const exe = process.platform === "win32" ? "claude.exe" : "claude";
+  const found = [];
+  for (const ide of [".antigravity-ide", ".antigravity", ".vscode", ".vscode-insiders", ".cursor", ".windsurf"]) {
+    const dir = path.join(home, ide, "extensions");
+    let names = [];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      const version = name.match(/^anthropic\.claude-code-(\d+\.\d+\.\d+)/)?.[1];
+      if (!version || compareVersions(version, CLAUDE_USAGE_MIN_VERSION) < 0) continue;
+      const bin = path.join(dir, name, "resources", "native-binary", exe);
+      if (fs.existsSync(bin)) found.push({ version, bin });
+    }
+  }
+  if (found.length > 0) {
+    found.sort((a, b) => compareVersions(b.version, a.version));
+    return found[0].bin;
+  }
+
+  const terminalBin = path.join(home, ".local", "bin", exe);
+  if (!fs.existsSync(terminalBin)) return null;
+  try {
+    const out = execFileSync(terminalBin, ["--version"], { encoding: "utf8", timeout: 3000, windowsHide: true });
+    const version = out.match(/\d+\.\d+\.\d+/)?.[0];
+    return version && compareVersions(version, CLAUDE_USAGE_MIN_VERSION) >= 0 ? terminalBin : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parse the output of the documented `/usage` prompt: an assistant message with `usage_report`
+ * (Agent SDK `SDKUsageReport`, marked experimental, so every field is checked).
+ */
+export function parseClaudeUsageReport(rawText) {
+  for (const line of String(rawText || "").split(/\r?\n/)) {
+    if (!line.includes('"usage_report"')) continue;
+    let limits;
+    try {
+      limits = JSON.parse(line)?.usage_report?.rate_limits?.limits;
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(limits)) continue;
+
+    const quotas = [];
+    for (const row of limits) {
+      if (!row || typeof row.percent !== "number") continue;
+      const kind = String(row.kind || "");
+      const scope = row.scope?.model?.display_name || row.scope?.surface?.display_name || "";
+      const base =
+        kind === "session"
+          ? "5h limit"
+          : kind.startsWith("weekly")
+            ? "7d limit"
+            : kind.replace(/_/g, " ") || "Usage limit";
+      const q = normalizeQuota({
+        label: scope ? `${base} (${scope})` : base,
+        used_percent: row.percent,
+        resets_at: row.resets_at,
+      });
+      if (q) quotas.push(q);
+    }
+    if (quotas.length > 0) {
+      return { updated_at: new Date().toISOString(), source: "claude_usage_command", quotas };
+    }
+  }
+  return null;
+}
+
+/** Store a `/usage` reading and keep the context data that the status line wrote. */
+function storeClaudeUsageReport(cachePath, report) {
+  if (!report) return;
+  writeJsonAtomic(cachePath, {
+    ...(readJsonFile(cachePath) || {}),
+    quotas: report.quotas,
+    quotas_updated_at: report.updated_at,
+    quotas_source: report.source,
+  });
+}
+
+function refreshClaudeUsage(claudeBin, dataDir, { sync, forceRefresh, ttlMs }) {
+  const cachePath = path.join(dataDir, "claude-usage.json");
+  const attemptPath = path.join(dataDir, "claude-usage-check.json");
+  const cached = readJsonFile(cachePath);
+  const lastReading = cached?.quotas?.length > 0 ? pastMs(cached.quotas_updated_at || cached.updated_at) : 0;
+  // The attempt file is shared by all bridge processes, so a failing lookup is not repeated by each.
+  const lastAttempt = pastMs(readJsonFile(attemptPath)?.attempted_at);
+  const now = Date.now();
+  const due = forceRefresh
+    ? now - lastAttempt >= CLAUDE_USAGE_FORCE_GAP_MS
+    : now - Math.max(lastReading, lastAttempt) >= ttlMs;
+  if (!due || claudeRefreshInFlight) return;
+  const resolvedBin = claudeBin !== undefined ? claudeBin : findClaudeBinary();
+  if (!resolvedBin) return;
+  writeJsonAtomic(attemptPath, { attempted_at: new Date(now).toISOString() });
+
+  const [file, ...prefix] = [].concat(resolvedBin);
+  const args = [...prefix, ...CLAUDE_USAGE_ARGS];
+  const options = { encoding: "utf8", timeout: CLAUDE_USAGE_TIMEOUT_MS, windowsHide: true, cwd: __dirname };
+  if (sync) {
+    try {
+      const out = execFileSync(file, args, { ...options, stdio: ["ignore", "pipe", "ignore"] });
+      storeClaudeUsageReport(cachePath, parseClaudeUsageReport(out));
+    } catch {
+      // non-fatal: keep the last reading
+    }
+    return;
+  }
+  claudeRefreshInFlight = true;
+  try {
+    const child = execFile(file, args, options, (err, stdout) => {
+      claudeRefreshInFlight = false;
+      if (!err) storeClaudeUsageReport(cachePath, parseClaudeUsageReport(stdout));
+    });
+    child.stdin?.end();
+    child.unref?.();
+  } catch {
+    claudeRefreshInFlight = false;
+  }
+}
+
 export function collectCodexUsage({ codexDir = path.join(os.homedir(), ".codex") } = {}) {
   const sessionsDir = path.join(codexDir, "sessions");
   const files = collectRecentFiles(sessionsDir, { ext: ".jsonl", maxDepth: 4, maxFiles: 8 });
@@ -367,7 +549,7 @@ export function collectCodexUsage({ codexDir = path.join(os.homedir(), ".codex")
     session_total_tokens: Number(totalUsage.total_tokens || 0),
     session_cached_tokens: Number(totalUsage.cached_input_tokens || 0),
     session_output_tokens: Number(totalUsage.output_tokens || 0),
-    quotas,
+    ...quotaFields(quotas, latestTimestamp, "local_log"),
     updated_at: latestTimestamp,
   };
 }
@@ -375,8 +557,22 @@ export function collectCodexUsage({ codexDir = path.join(os.homedir(), ".codex")
 export function collectClaudeUsage({
   claudeDir = path.join(os.homedir(), ".claude"),
   dataDir = BRIDGE_DATA_DIR,
+  claudeBin = undefined, // path, or [program, ...leading arguments]
+  skipLiveCli = process.env.BRIDGE_SKIP_LIVE_CLI === "1",
+  allowSyncCli = false,
+  forceRefresh = false,
+  claudeTtlMs = CLAUDE_USAGE_TTL_MS,
 } = {}) {
-  const statusLineData = readJsonFile(path.join(dataDir, "claude-usage.json"));
+  if (!skipLiveCli) {
+    refreshClaudeUsage(claudeBin, dataDir, {
+      sync: allowSyncCli || forceRefresh,
+      forceRefresh,
+      ttlMs: claudeTtlMs,
+    });
+  }
+
+  // Limits come from `/usage` or the status line; context data only from the status line.
+  const snapshot = readJsonFile(path.join(dataDir, "claude-usage.json"));
   const projectsDir = path.join(claudeDir, "projects");
   const files = collectRecentFiles(projectsDir, {
     ext: ".jsonl",
@@ -385,7 +581,7 @@ export function collectClaudeUsage({
     maxAgeMs: SEVEN_DAYS_MS,
   });
 
-  if (files.length === 0 && !statusLineData) {
+  if (files.length === 0 && !snapshot) {
     return {
       agent_id: "claude",
       label: "Claude Code",
@@ -452,7 +648,7 @@ export function collectClaudeUsage({
     }
   }
 
-  if (!latestTimestamp && window7dTokens === 0 && !statusLineData) {
+  if (!latestTimestamp && window7dTokens === 0 && !snapshot) {
     return {
       agent_id: "claude",
       label: "Claude Code",
@@ -467,26 +663,21 @@ export function collectClaudeUsage({
     contextLimit > 0
       ? Math.min(100, Math.round((contextUsed / contextLimit) * 1000) / 10)
       : null;
-  let quotas = [];
   let model = latestModel || "claude";
   let source = "local_log";
   let updatedAt = latestTimestamp || (files[0] ? new Date(files[0].mtimeMs).toISOString() : null);
 
-  if (statusLineData) {
-    if (statusLineData.model) model = statusLineData.model;
-    if (Number.isFinite(Number(statusLineData.context_limit)) && Number(statusLineData.context_limit) > 0) {
-      contextLimit = Number(statusLineData.context_limit);
+  // A status line snapshot from an earlier terminal session must not hide a newer panel session.
+  const snapshotMs = Date.parse(snapshot?.updated_at || "");
+  if (Number.isFinite(snapshotMs) && !(Date.parse(latestTimestamp || "") > snapshotMs)) {
+    if (snapshot.model) model = snapshot.model;
+    if (Number(snapshot.context_limit) > 0) contextLimit = Number(snapshot.context_limit);
+    // null means "not reported yet", as at the start of a session
+    if (typeof snapshot.context_used === "number") contextUsed = snapshot.context_used;
+    if (typeof snapshot.context_percent === "number") {
+      contextPercent = Math.min(100, round1(snapshot.context_percent));
     }
-    if (Number.isFinite(Number(statusLineData.context_used)) && Number(statusLineData.context_used) >= 0) {
-      contextUsed = Number(statusLineData.context_used);
-    }
-    if (Number.isFinite(Number(statusLineData.context_percent))) {
-      contextPercent = Math.min(100, Math.round(Number(statusLineData.context_percent) * 10) / 10);
-    }
-    if (Array.isArray(statusLineData.quotas) && statusLineData.quotas.length > 0) {
-      quotas = statusLineData.quotas.map(normalizeQuota).filter(Boolean);
-    }
-    if (statusLineData.updated_at) updatedAt = statusLineData.updated_at;
+    updatedAt = snapshot.updated_at;
     source = "claude_statusline";
   }
 
@@ -503,7 +694,11 @@ export function collectClaudeUsage({
     window_5h_tokens: window5hTokens,
     window_5h_output_tokens: window5hOutput,
     window_7d_tokens: window7dTokens,
-    quotas,
+    ...quotaFields(
+      snapshot?.quotas,
+      snapshot?.quotas_updated_at || snapshot?.updated_at,
+      snapshot?.quotas_source || "claude_statusline"
+    ),
     updated_at: updatedAt,
   };
 }
@@ -571,9 +766,6 @@ export function collectGeminiUsage({
     ? Number(reportedFile.context_used)
     : estimatedTokens;
   const contextPercent = Math.min(100, Math.round((contextUsed / contextLimit) * 1000) / 10);
-  const quotas = Array.isArray(reportedFile?.quotas)
-    ? reportedFile.quotas.map(normalizeQuota).filter(Boolean)
-    : [];
 
   return {
     agent_id: "gemini",
@@ -587,7 +779,7 @@ export function collectGeminiUsage({
     context_percent: contextPercent,
     estimated: !Number.isFinite(Number(reportedFile?.context_used)),
     recent_entries: turnCount,
-    quotas,
+    ...quotaFields(reportedFile?.quotas, reportedFile?.updated_at, reportedFile?.source || "agy_cli"),
     updated_at: reportedFile?.updated_at || updatedAt,
   };
 }
@@ -615,15 +807,17 @@ function mergeReportedUsage(localEntry, agentSessions = []) {
       Math.round((merged.context_used / merged.context_limit) * 1000) / 10
     );
   }
-  if (Array.isArray(reported.quotas) && reported.quotas.length > 0) {
-    merged.quotas = reported.quotas.map(normalizeQuota).filter(Boolean);
-  } else if (Number.isFinite(Number(reported.quota_used_percent))) {
-    const q = normalizeQuota({
-      label: reported.quota_label || "Usage limit",
-      used_percent: reported.quota_used_percent,
-      resets_at: reported.quota_resets_at || null,
-    });
-    if (q) merged.quotas = [q];
+  // Self-reported limits carry no time of their own, so they only fill in for a missing reading.
+  if (!localEntry.quotas?.length) {
+    const reportedQuotas =
+      Array.isArray(reported.quotas) && reported.quotas.length > 0
+        ? reported.quotas
+        : [{
+            label: reported.quota_label,
+            used_percent: reported.quota_used_percent,
+            resets_at: reported.quota_resets_at,
+          }];
+    Object.assign(merged, quotaFields(reportedQuotas, reported.updated_at, "agent_reported"));
   }
   merged.source = localEntry.source === "none" ? "agent_reported" : `${localEntry.source}+reported`;
   return merged;

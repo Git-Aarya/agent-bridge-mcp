@@ -17,7 +17,7 @@ A lightweight, global, **on-demand** [Model Context Protocol (MCP)](https://mode
 
 - **100% On-Demand (Dormant by Default)**: Normal solo sessions stay completely untouched — no background chatter, no unexpected tool calls, no open tabs.
 - **Auto-Opening IDE Editor Tab**: The moment you trigger collaboration on any project, a live native-themed **Agent Bridge** tab automatically opens right next to your open code files (without stealing typing focus), showing:
-  - **Live AI Usage & Context Windows** separately for **Claude Code**, **Codex**, and **Gemini / Antigravity** (context window progress bars plus exact 5h/7d rate-limit meters & reset times via official sources: **Codex** local session JSONL, **Antigravity** `agy usage --json` cached every 60s, and **Claude Code** official `statusLine` telemetry in `~/.claude/settings.json`)
+  - **Live AI Usage & Context Windows** separately for **Claude Code**, **Codex**, and **Gemini / Antigravity** (context window progress bars plus exact 5h/7d rate-limit meters & reset times via official sources: **Codex** local session JSONL, **Antigravity** `agy usage --json` cached every 60s, and **Claude Code** documented `/usage` report, asked for at most every 5 minutes without a model request, plus `statusLine` telemetry from terminal sessions). Every reading shows its age and source, and limits whose reset time has passed are hidden.
   - **Live Alerts & One-Click Review Approval**: highlights unclaimed ready tasks waiting on non-listening peers and adds a one-click **Approve & Unlock** button on `review` tasks
   - **Session Policy Bar**: displays active session-wide guardrails (`bridge_session(action="start", policy={...})`) automatically attached when workers claim tasks
   - Connected agents with live `progress_note` updates, delegated tasks, live messages, active file locks, and shared memory — plus one-click **Refresh**, **Terminal Tab**, **Clear**, and **Stop Session** buttons.
@@ -52,7 +52,7 @@ Then **reload your IDE window** (`Ctrl+Shift+P` / `Cmd+Shift+P` → **Developer:
 - Backs up every touched config file locally into `backups/` (gitignored) before editing.
 - Registers `agent_bridge` in each agent's **global** MCP config with its own `BRIDGE_AGENT_ID`:
   - **Antigravity / Gemini**: `~/.gemini/config/mcp_config.json` (+ `~/.gemini/settings.json` if present)
-  - **Claude Code**: `~/.claude.json` (+ official `statusLine` telemetry in `~/.claude/settings.json` for live 5h/7d rate-limit percentages)
+  - **Claude Code**: `~/.claude.json` (+ official `statusLine` telemetry in `~/.claude/settings.json` for live 5h/7d rate-limit percentages from terminal sessions; the `/usage` report needs no setup, only Claude Code 2.1.273 or later in an IDE extension or `~/.local/bin`, or `CLAUDE_BIN` pointing at one)
   - **Codex**: `~/.codex/config.toml` (`tool_timeout_sec = 360`)
 - Appends a fenced (`<!-- agent-bridge:start -->`) dormant-by-default rule without overwriting your existing `GEMINI.md`, `CLAUDE.md`, or `AGENTS.md`.
 - Installs global on-demand skills/commands: `/bridge` (Claude Code), `$bridge` (Codex), and `bridge` (Antigravity).

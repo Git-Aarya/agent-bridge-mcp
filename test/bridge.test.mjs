@@ -6,7 +6,19 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { collectClaudeUsage, collectGeminiUsage, parseAgyUsageJson } from "../usage.mjs";
+import {
+  collectAllUsage,
+  collectClaudeUsage,
+  collectGeminiUsage,
+  findClaudeBinary,
+  liveQuotas,
+  parseAgyUsageJson,
+  parseClaudeUsageReport,
+} from "../usage.mjs";
+
+// Never start a real agent CLI from the tests
+process.env.BRIDGE_SKIP_LIVE_CLI = "1";
+delete process.env.CLAUDE_BIN;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -23,6 +35,7 @@ async function spawnAgent(agentId) {
       ...process.env,
       BRIDGE_AGENT_ID: agentId,
       BRIDGE_DB_PATH: testDb,
+      BRIDGE_USAGE_DIR: tmpDir,
       BRIDGE_SKIP_LIVE_CLI: "1",
     },
     stderr: "pipe",
@@ -344,6 +357,9 @@ async function run() {
     }
 
     // 9. Official quota parsers: Antigravity `agy usage --json` & Claude Code `statusLine`
+    const HOUR = 3_600_000;
+    const isoIn = (ms) => new Date(Date.now() + ms).toISOString();
+    const unixIn = (ms) => Math.round((Date.now() + ms) / 1000);
     const sampleAgyJson = JSON.stringify({
       status: "SUCCESS",
       command: {
@@ -353,8 +369,8 @@ async function run() {
             {
               name: "Gemini Models",
               buckets: [
-                { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.21, reset_time: "2027-01-01T23:54:26Z" },
-                { id: "gemini-5h", window: "5h", remaining_fraction: 0.64, reset_time: "2026-12-27T04:56:20Z" },
+                { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.21, reset_time: isoIn(100 * HOUR) },
+                { id: "gemini-5h", window: "5h", remaining_fraction: 0.64, reset_time: isoIn(2 * HOUR) },
               ],
             },
           ],
@@ -381,24 +397,28 @@ async function run() {
     assert.equal(geminiUsage.available, true);
     assert.equal(geminiUsage.quotas[0].used_percent, 36);
     assert.equal(geminiUsage.quotas[0].remaining_percent, 64);
+    assert.equal(geminiUsage.quotas_updated_at, agyParsed.updated_at);
+    assert.equal(geminiUsage.quotas_source, "agy_cli");
 
     const statusLineScript = path.resolve(__dirname, "..", "claude-statusline.mjs");
     const claudeOut = path.join(isolatedDataDir, "claude-usage.json");
-    const statusOut = execFileSync(process.execPath, ["--no-warnings", statusLineScript], {
-      input: JSON.stringify({
-        model: { display_name: "Claude Opus" },
-        context_window: {
-          context_window_size: 1000000,
-          used_percentage: 28.4,
-          current_usage: { input_tokens: 100000, cache_read_input_tokens: 184000 },
-        },
-        rate_limits: {
-          five_hour: { used_percentage: 10.0, resets_at: 1798350000 },
-          seven_day: { used_percentage: 4.5, resets_at: 1798900000 },
-        },
-      }),
-      env: { ...process.env, BRIDGE_USAGE_OUT: claudeOut },
-      encoding: "utf8",
+    const runStatusLine = (payload) =>
+      execFileSync(process.execPath, ["--no-warnings", statusLineScript], {
+        input: JSON.stringify(payload),
+        env: { ...process.env, BRIDGE_USAGE_OUT: claudeOut },
+        encoding: "utf8",
+      });
+    const statusOut = runStatusLine({
+      model: { display_name: "Claude Opus" },
+      context_window: {
+        context_window_size: 1000000,
+        used_percentage: 28.4,
+        current_usage: { input_tokens: 100000, cache_read_input_tokens: 184000 },
+      },
+      rate_limits: {
+        five_hour: { used_percentage: 10.0, resets_at: unixIn(3 * HOUR) },
+        seven_day: { used_percentage: 4.5, resets_at: unixIn(90 * HOUR) },
+      },
     });
     assert.match(statusOut, /Claude Opus/);
     assert.match(statusOut, /5h 10%/);
@@ -411,6 +431,160 @@ async function run() {
     assert.equal(claudeParsed.quotas[0].used_percent, 10);
     assert.equal(claudeParsed.quotas[0].remaining_percent, 90);
     assert.equal(claudeParsed.quotas[1].used_percent, 4.5);
+    assert.equal(claudeParsed.quotas_source, "claude_statusline");
+    assert.ok(Date.now() - Date.parse(claudeParsed.quotas_updated_at) < 60_000, "Reading must carry its own time");
+
+    // 10. A limit whose reset time has passed is never shown, and freshness survives merging
+    const readClaudeOut = () => JSON.parse(fs.readFileSync(claudeOut, "utf8"));
+    const writeClaudeOut = (obj) => fs.writeFileSync(claudeOut, JSON.stringify(obj), "utf8");
+    const claudeOpts = { claudeDir: path.join(tmpDir, "no-claude"), dataDir: isolatedDataDir };
+    assert.deepEqual(
+      liveQuotas([
+        { label: "past", used_percent: 90, resets_at: isoIn(-1000) },
+        { label: "future", used_percent: 20, resets_at: isoIn(HOUR) },
+        { label: "no reset time", used_percent: 5, resets_at: null },
+        { label: "no value", used_percent: null, resets_at: isoIn(HOUR) },
+      ]).map((q) => [q.label, q.remaining_percent]),
+      [["future", 80], ["no reset time", 95]]
+    );
+
+    // A new terminal session has no rate_limits yet: earlier limits stay, with their own time
+    const readAt = isoIn(-20 * 60_000);
+    writeClaudeOut({ ...readClaudeOut(), updated_at: readAt, quotas_updated_at: readAt });
+    runStatusLine({ model: { display_name: "Claude Opus" }, context_window: { context_window_size: 1000000 } });
+    const afterRestart = collectClaudeUsage(claudeOpts);
+    assert.equal(afterRestart.quotas.length, 2, "Limits must survive a status line run without rate_limits");
+    assert.equal(afterRestart.quotas_updated_at, readAt, "Kept limits must not look freshly read");
+
+    const fiveHourPassed = readClaudeOut();
+    fiveHourPassed.quotas[0].resets_at = isoIn(-60_000);
+    writeClaudeOut(fiveHourPassed);
+    assert.deepEqual(collectClaudeUsage(claudeOpts).quotas.map((q) => q.label), ["7d limit"]);
+    fiveHourPassed.quotas[1].resets_at = isoIn(-60_000);
+    writeClaudeOut(fiveHourPassed);
+    const allPassed = collectClaudeUsage(claudeOpts);
+    assert.deepEqual([allPassed.quotas, allPassed.quotas_updated_at], [[], null]);
+
+    fs.writeFileSync(
+      path.join(isolatedDataDir, "gemini-usage.json"),
+      JSON.stringify({ ...agyParsed, quotas: [{ label: "5h limit", used_percent: 99, resets_at: isoIn(-1000) }] }),
+      "utf8"
+    );
+    const isolated = { ...claudeOpts, geminiDir: path.join(tmpDir, "no-gemini"), codexDir: path.join(tmpDir, "no-codex") };
+    assert.deepEqual(collectGeminiUsage(isolated).quotas, []);
+
+    // Self-reported limits have no time of their own: they fill a gap but never hide a real reading
+    const selfReport = [{ agent_id: "claude", last_seen_at: isoIn(0), usage: { quota_used_percent: 77 } }];
+    const filledIn = collectAllUsage(selfReport, isolated).tools[0];
+    assert.deepEqual([filledIn.quotas[0].used_percent, filledIn.quotas_source], [77, "agent_reported"]);
+    writeClaudeOut({ quotas: [{ label: "5h limit", used_percent: 12, resets_at: isoIn(HOUR) }], quotas_updated_at: readAt });
+    const notHidden = collectAllUsage(selfReport, isolated).tools[0];
+    assert.deepEqual([notHidden.quotas[0].used_percent, notHidden.quotas_updated_at], [12, readAt]);
+
+    // An old terminal snapshot must not hide the context of a newer panel session
+    const claudeDir = path.join(tmpDir, "claude-home");
+    fs.mkdirSync(path.join(claudeDir, "projects", "demo"), { recursive: true });
+    fs.writeFileSync(
+      path.join(claudeDir, "projects", "demo", "s.jsonl"),
+      JSON.stringify({ timestamp: isoIn(-60_000), message: { id: "m1", model: "claude-opus-5-6", usage: { input_tokens: 5000, output_tokens: 10 } } }) + "\n",
+      "utf8"
+    );
+    const cliSnapshot = { updated_at: readAt, model: "Old CLI", context_used: 900000, context_limit: 1000000, context_percent: 90, quotas: [] };
+    writeClaudeOut(cliSnapshot);
+    const newerPanel = collectClaudeUsage({ ...claudeOpts, claudeDir });
+    assert.deepEqual([newerPanel.context_used, newerPanel.source], [5000, "local_log"]);
+    writeClaudeOut({ ...cliSnapshot, updated_at: isoIn(0) });
+    assert.equal(collectClaudeUsage({ ...claudeOpts, claudeDir }).context_used, 900000);
+
+    // 11. Documented `/usage` report (works for IDE panel users, no terminal session needed)
+    const usageStream = [
+      JSON.stringify({ type: "system", subtype: "init" }),
+      "not json \"usage_report\"",
+      JSON.stringify({
+        type: "assistant",
+        message: { model: "<synthetic>" },
+        usage_report: {
+          rate_limits: {
+            limits: [
+              { kind: "session", group: "session", percent: 23, resets_at: isoIn(4 * HOUR), scope: null },
+              { kind: "weekly_all", group: "weekly", percent: 11, resets_at: isoIn(80 * HOUR), scope: null },
+              { kind: "weekly_scoped", group: "weekly", percent: 3, resets_at: null, scope: { model: { display_name: "Opus" } } },
+              { kind: "session", group: "session", percent: null, resets_at: null },
+            ],
+          },
+        },
+      }),
+      JSON.stringify({ type: "result", subtype: "success" }),
+    ].join("\n");
+    assert.deepEqual(
+      parseClaudeUsageReport(usageStream).quotas.map((q) => [q.label, q.used_percent, q.remaining_percent]),
+      [["5h limit", 23, 77], ["7d limit", 11, 89], ["7d limit (Opus)", 3, 97]]
+    );
+    for (const empty of ["", "plain text", JSON.stringify({ usage_report: { rate_limits: null } }), JSON.stringify({ usage_report: { rate_limits: { limits: [] } } })]) {
+      assert.equal(parseClaudeUsageReport(empty), null);
+    }
+
+    // Stand-in for Claude Code: counts its runs, checks its arguments, prints the report
+    const fakeClaude = path.join(tmpDir, "fake-claude.mjs");
+    const runsFile = path.join(tmpDir, "fake-claude-runs.txt");
+    fs.writeFileSync(path.join(tmpDir, "fake-stream.jsonl"), usageStream, "utf8");
+    fs.writeFileSync(
+      fakeClaude,
+      `import fs from "node:fs";
+fs.appendFileSync(${JSON.stringify(runsFile)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+if (process.env.FAKE_CLAUDE_FAIL) process.exit(1);
+process.stdout.write(fs.readFileSync(${JSON.stringify(path.join(tmpDir, "fake-stream.jsonl"))}, "utf8"));`,
+      "utf8"
+    );
+    const runs = () => fs.readFileSync(runsFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const live = { ...claudeOpts, claudeBin: [process.execPath, fakeClaude], skipLiveCli: false, allowSyncCli: true };
+    const attemptFile = path.join(isolatedDataDir, "claude-usage-check.json");
+    const fromReport = collectClaudeUsage(live);
+    assert.equal(fromReport.quotas_source, "claude_usage_command");
+    assert.deepEqual(fromReport.quotas.map((q) => q.used_percent), [23, 11, 3]);
+    assert.equal(fromReport.context_used, 900000, "A /usage reading must keep the status line's context data");
+    assert.deepEqual(runs()[0].slice(0, 2), ["-p", "/usage"]);
+    assert.ok(["--safe-mode", "--strict-mcp-config", "--no-session-persistence"].every((f) => runs()[0].includes(f)));
+    collectClaudeUsage(live);
+    assert.equal(runs().length, 1, "A recent reading must not be asked for again");
+    collectClaudeUsage({ ...live, forceRefresh: true });
+    assert.equal(runs().length, 1, "Refresh clicks in quick succession must not repeat the lookup");
+    fs.writeFileSync(attemptFile, JSON.stringify({ attempted_at: isoIn(-30_000) }), "utf8");
+    collectClaudeUsage({ ...live, forceRefresh: true });
+    assert.equal(runs().length, 2, "Refresh must ask again");
+
+    // A failing lookup keeps the last reading with its old time and is not retried at once
+    writeClaudeOut({ ...readClaudeOut(), quotas_updated_at: readAt });
+    fs.writeFileSync(attemptFile, JSON.stringify({ attempted_at: readAt }), "utf8");
+    process.env.FAKE_CLAUDE_FAIL = "1";
+    const afterFailure = collectClaudeUsage(live);
+    collectClaudeUsage(live);
+    delete process.env.FAKE_CLAUDE_FAIL;
+    assert.equal(runs().length, 3);
+    assert.deepEqual([afterFailure.quotas.length, afterFailure.quotas_updated_at], [3, readAt]);
+
+    // Background refresh, as used inside MCP tool calls
+    fs.writeFileSync(attemptFile, JSON.stringify({ attempted_at: readAt }), "utf8");
+    collectClaudeUsage({ ...live, allowSyncCli: false });
+    for (let i = 0; i < 100 && readClaudeOut().quotas_updated_at === readAt; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.notEqual(readClaudeOut().quotas_updated_at, readAt, "Background refresh must store a new reading");
+
+    // The newest bundled program wins; versions without the structured report are never started
+    const fakeHome = path.join(tmpDir, "fake-home");
+    const addBundled = (ide, version) => {
+      const dir = path.join(fakeHome, ide, "extensions", `anthropic.claude-code-${version}-test`, "resources", "native-binary");
+      fs.mkdirSync(dir, { recursive: true });
+      const bin = path.join(dir, process.platform === "win32" ? "claude.exe" : "claude");
+      fs.writeFileSync(bin, "");
+      return bin;
+    };
+    addBundled(".antigravity", "2.1.123");
+    assert.equal(findClaudeBinary({ home: fakeHome }), null);
+    addBundled(".vscode", "2.1.273");
+    const newest = addBundled(".antigravity-ide", "2.1.1000");
+    assert.equal(findClaudeBinary({ home: fakeHome }), newest);
 
     // Cleanup stop
     await gemini.call("bridge_session", { action: "stop" });

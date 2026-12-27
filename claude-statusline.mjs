@@ -5,6 +5,8 @@
  * exact live `rate_limits` (5h / 7d used_percentage + resets_at) and
  * `context_window` metrics to `data/claude-usage.json`, and outputs a crisp
  * one-line summary for Claude Code's own status bar.
+ * The IDE panel did not run the status line when tested (Claude Code 2.1.358), so `usage.mjs`
+ * also asks for the `/usage` report and stores its limits in the same file.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -109,14 +111,32 @@ if (rl.extra_usage && rl.extra_usage.used_percentage !== undefined && rl.extra_u
   }
 }
 
+const now = new Date().toISOString();
 const snapshot = {
-  updated_at: new Date().toISOString(),
+  updated_at: now,
   model,
   context_used: contextUsed,
   context_limit: contextLimit,
   context_percent: contextPercent,
   quotas,
+  quotas_updated_at: now,
+  quotas_source: "claude_statusline",
 };
+
+// `rate_limits` is absent until the first API response of a session: keep the last known limits
+// with their original time instead of wiping them.
+if (quotas.length === 0) {
+  let previous = null;
+  try {
+    previous = JSON.parse(fs.readFileSync(outPath, "utf8"));
+  } catch {
+    // no earlier snapshot
+  }
+  const known = Array.isArray(previous?.quotas) && previous.quotas.length > 0;
+  snapshot.quotas = known ? previous.quotas : [];
+  snapshot.quotas_updated_at = known ? previous.quotas_updated_at || previous.updated_at || null : null;
+  snapshot.quotas_source = known ? previous.quotas_source || "claude_statusline" : null;
+}
 
 try {
   fs.mkdirSync(path.dirname(outPath), { recursive: true });

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import Module from "node:module";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -194,6 +195,78 @@ try {
   });
   await new Promise((r) => setTimeout(r, 950));
   assert.equal(createdPanels.length, 2, "Brand new session should auto-open dashboard tab again");
+
+  // 6. Limits: a passed reset is hidden, an older cache fills the gap, and each reading shows its age and source
+  const isoIn = (ms) => new Date(Date.now() + ms).toISOString();
+  const tool = (agent_id, extra = {}) => ({ agent_id, label: agent_id, available: true, model: "m", quotas: [], ...extra });
+  const usageState = (tools, seq) => ({
+    exported_at: new Date().toISOString(),
+    session: { active: true, seq, trigger_seq: 5, started_at: sess2Start },
+    agents: [], tasks: [], messages: [], locks: [], memory: [],
+    usage: { collected_at: new Date().toISOString(), tools },
+  });
+  const fiveMinAgo = isoIn(-5 * 60_000 - 1000);
+  fs.writeFileSync(path.join(dataDir, "claude-usage.json"), JSON.stringify({
+    quotas: [
+      { label: "5h limit", used_percent: 91, remaining_percent: 9, resets_at: isoIn(-1000) },
+      { label: "7d limit", used_percent: 11, remaining_percent: 89, resets_at: isoIn(3_600_000) },
+    ],
+    quotas_updated_at: fiveMinAgo,
+    quotas_source: "claude_usage_command",
+  }), "utf8");
+  writeState(usageState([tool("claude"), tool("codex")], 7));
+  await new Promise((r) => setTimeout(r, 950));
+  const pushed = createdPanels[1].posted.filter((m) => m.type === "state").at(-1).state;
+  const pushedClaude = pushed.usage.tools[0];
+  assert.deepEqual(pushedClaude.quotas.map((q) => q.label), ["7d limit"], "Expired cached limits must not be restored");
+  assert.equal(pushedClaude.quotas_updated_at, fiveMinAgo);
+
+  // Run the real dashboard script against a minimal page
+  const elements = new Map();
+  const element = (id) => {
+    if (!elements.has(id)) elements.set(id, { id, innerHTML: "", textContent: "", className: "", style: {}, addEventListener() {} });
+    return elements.get(id);
+  };
+  let onMessage = null;
+  let onTick = null;
+  const html = createdPanels[1].webview.html;
+  const script = html.slice(html.indexOf(">", html.indexOf("<script nonce=")) + 1, html.lastIndexOf("</script>"));
+  let clock = Date.now();
+  class FakeDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [clock])); }
+    static now() { return clock; }
+  }
+  vm.runInNewContext(script, {
+    acquireVsCodeApi: () => ({ postMessage() {} }),
+    document: { getElementById: element, addEventListener() {}, querySelectorAll: () => [] },
+    window: { addEventListener(type, cb) { if (type === "message") onMessage = cb; } },
+    setInterval(cb) { onTick = cb; },
+    confirm: () => true,
+    Date: FakeDate,
+  });
+  const show = (state) => {
+    onMessage({ data: { type: "state", state } });
+    return element("usageRow").innerHTML;
+  };
+  const shown = show(pushed);
+  assert.match(shown, /7d limit/);
+  assert.match(shown, /Limits updated 5m ago · .+ · from Claude Code \/usage</);
+  assert.doesNotMatch(shown, /5h limit|out of date/);
+
+  // The panel stays open: the age grows, then the limit resets and the hint takes over
+  clock += 40 * 60_000;
+  onTick();
+  assert.match(element("usageRow").innerHTML, /Limits updated 45m ago · .+ · may be out of date/);
+  clock += 60 * 60_000;
+  onTick();
+  assert.doesNotMatch(element("usageRow").innerHTML, /7d limit|Limits updated/);
+  assert.match(element("usageRow").innerHTML, /No current 5h\/7d reading\. Press Refresh/);
+  clock = Date.now();
+
+  const cliReading = { quotas: [{ label: "5h limit", used_percent: 40, resets_at: isoIn(3_600_000) }], quotas_updated_at: isoIn(-10_000), quotas_source: "claude_statusline" };
+  assert.match(show(usageState([tool("claude", cliReading)], 8)), /Limits updated just now · .+ · from CLI statusLine</);
+  assert.match(show(usageState([tool("codex", { ...cliReading, quotas_updated_at: null, quotas_source: "agent_reported" })], 9)), /Limits read at an unknown time · reported by agent</);
+  assert.match(show(usageState([tool("claude", { window_5h_tokens: 12_000 })], 10)), /these are token counts from recent local logs:.*5h: 12\.0k tok/);
 
   console.log("PASS: IDE extension on-demand auto-open, live refresh, and dismiss tests passed!");
 } finally {

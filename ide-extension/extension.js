@@ -50,6 +50,12 @@ function readJsonSafe(filePath) {
   }
 }
 
+function liveQuotas(quotas) {
+  return Array.isArray(quotas)
+    ? quotas.filter((q) => q && !(q.resets_at && Date.parse(q.resets_at) <= Date.now()))
+    : [];
+}
+
 function enrichUsageFromCaches(state) {
   if (!state || typeof state !== "object") return state;
   const dataDir = path.join(getConfig().bridgeDir, "data");
@@ -66,16 +72,23 @@ function enrichUsageFromCaches(state) {
     if (!cached) continue;
     const entry = tools.find((t) => t && t.agent_id === agentId);
     if (!entry) continue;
-    if ((!Array.isArray(entry.quotas) || entry.quotas.length === 0) && Array.isArray(cached.quotas) && cached.quotas.length > 0) {
+    const cachedQuotas = liveQuotas(cached.quotas);
+    const cachedAt = cached.quotas_updated_at || cached.updated_at || null;
+    const cachedSource =
+      cached.quotas_source || cached.source || (agentId === "claude" ? "claude_statusline" : "agy_cli");
+    // Undated limits can come from a bridge process that still runs an older version
+    if ((liveQuotas(entry.quotas).length === 0 || !entry.quotas_updated_at) && cachedQuotas.length > 0) {
       entry.available = true;
-      entry.quotas = cached.quotas;
+      entry.quotas = cachedQuotas;
+      entry.quotas_updated_at = cachedAt;
+      entry.quotas_source = cachedSource;
       if (cached.model && (!entry.model || entry.model === "gemini" || entry.model === "claude")) {
         entry.model = cached.model;
       }
       if (cached.updated_at) entry.updated_at = cached.updated_at;
       if (cached.source) entry.source = cached.source;
     }
-    if (agentId === "claude" && Number.isFinite(Number(cached.context_used)) && !entry.context_used) {
+    if (agentId === "claude" && Number(cached.context_used) > 0 && !entry.context_used) {
       entry.context_used = Number(cached.context_used);
       if (Number.isFinite(Number(cached.context_limit))) entry.context_limit = Number(cached.context_limit);
       if (Number.isFinite(Number(cached.context_percent))) entry.context_percent = Number(cached.context_percent);
@@ -97,7 +110,7 @@ function runBridgeCtl(args) {
     execFile(
       nodePath,
       ["--no-warnings", ctlPath, ...args],
-      { windowsHide: true, timeout: 10000 },
+      { windowsHide: true, timeout: 20000 },
       (err, stdout, stderr) => {
         resolve({ ok: !err, stdout: stdout || "", stderr: stderr || (err ? err.message : "") });
       }
@@ -645,8 +658,106 @@ function buildWebviewHtml(webview) {
       '</div>';
     }
 
+    function fmtAge(iso) {
+      const mins = Math.floor((Date.now() - Date.parse(iso)) / 60000);
+      if (mins < 1) return "just now";
+      if (mins < 60) return mins + "m ago";
+      if (mins < 48 * 60) return Math.floor(mins / 60) + "h ago";
+      return Math.floor(mins / 1440) + "d ago";
+    }
+
+    const QUOTA_SOURCES = {
+      claude_usage_command: "from Claude Code /usage",
+      claude_statusline: "from CLI statusLine",
+      agy_cli: "from agy usage",
+      local_log: "from session log",
+      agent_reported: "reported by agent",
+    };
+
+    // When and where the limits below were read, e.g. "Limits updated 2m ago · 4:10 PM · from CLI statusLine"
+    function renderFreshness(u) {
+      const source = QUOTA_SOURCES[u.quotas_source] || "";
+      const readAt = Date.parse(u.quotas_updated_at || "");
+      const parts = [];
+      if (Number.isFinite(readAt)) {
+        const clock = new Date(readAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+        parts.push("Limits updated " + fmtAge(u.quotas_updated_at), clock);
+      } else {
+        parts.push("Limits read at an unknown time");
+      }
+      if (source) parts.push(source);
+      if (Date.now() - readAt > 30 * 60000) parts.push("may be out of date");
+      return '<div class="small-muted">' + esc(parts.join(" · ")) + '</div>';
+    }
+
+    let lastUsage = null;
+
+    function renderUsage(usageState) {
+      const usage = usageState || {};
+      lastUsage = usage;
+      const tools = usage.tools || [];
+      document.getElementById("usageUpdated").textContent = usage.collected_at ? ("Synced " + fmtTime(usage.collected_at)) : "";
+      const usageRow = document.getElementById("usageRow");
+      if (tools.length === 0) {
+        usageRow.innerHTML = '<div class="empty">No local AI usage telemetry detected yet.</div>';
+        return;
+      }
+      usageRow.innerHTML = tools.map((u) => {
+        const planTag = u.plan ? (' · ' + u.plan) : '';
+        const modelLabel = u.model ? (u.model + planTag) : (u.available ? 'active' : 'no recent log');
+        let body = "";
+        if (!u.available) {
+          body = '<div class="small-muted">No recent local session log detected.</div>';
+        } else {
+          if (u.context_limit) {
+            const estPrefix = u.estimated ? "~" : "";
+            const ctxText = estPrefix + fmtTokens(u.context_used) + " / " + fmtTokens(u.context_limit) + " (" + Number(u.context_percent || 0).toFixed(1) + "%)";
+            body += renderMeter("Context window", ctxText, u.context_percent);
+          }
+          // Checked again here because a limit can reset while the panel is open
+          const quotas = (Array.isArray(u.quotas) ? u.quotas : []).filter(
+            (q) => q && !(q.resets_at && Date.parse(q.resets_at) <= Date.now())
+          );
+          for (const q of quotas) {
+            const used = Number(q.used_percent || 0);
+            const rem = Number.isFinite(Number(q.remaining_percent))
+              ? Number(q.remaining_percent)
+              : Math.max(0, 100 - used);
+            const resetNote = q.resets_at ? (" · resets " + fmtReset(q.resets_at)) : "";
+            body += renderMeter(
+              q.label || "Usage limit",
+              used.toFixed(1) + "% used (" + rem.toFixed(0) + "% left)" + resetNote,
+              used
+            );
+          }
+          const stats = [];
+          if (Number(u.window_5h_tokens || 0) > 0) stats.push("5h: " + fmtTokens(u.window_5h_tokens) + " tok");
+          if (Number(u.window_7d_tokens || 0) > 0) stats.push("7d: " + fmtTokens(u.window_7d_tokens) + " tok");
+          if (Number(u.session_total_tokens || 0) > 0) stats.push("Session: " + fmtTokens(u.session_total_tokens) + " tok");
+          if (Number(u.recent_entries || 0) > 0) stats.push("Recent turns: " + u.recent_entries);
+          if (quotas.length > 0) {
+            body += renderFreshness(u);
+          } else if (u.agent_id === "claude") {
+            body += '<div class="small-muted">No current 5h/7d reading. Press Refresh to ask Claude Code for one, or send a message in a terminal claude session.' +
+              (stats.length > 0 ? ' Until then, these are token counts from recent local logs:' : '') + '</div>';
+          }
+          if (stats.length > 0) {
+            body += '<div class="small-muted mono">' + esc(stats.join("  |  ")) + '</div>';
+          }
+        }
+        return '<div class="usage-card">' +
+          '<div class="agent-head">' +
+            '<span class="agent-badge ' + agentClass(u.agent_id) + '">' + esc(u.label || u.agent_id) + '</span>' +
+            '<span class="small-muted mono">' + esc(modelLabel) + '</span>' +
+          '</div>' +
+          body +
+        '</div>';
+      }).join("");
+    }
+
     function render(state) {
       if (!state) {
+        lastUsage = null;
         document.getElementById("sessionPill").className = "status-pill inactive";
         document.getElementById("sessionLabel").textContent = "Dormant";
         document.getElementById("sessionMeta").textContent = "No bridge activity yet. Invoke /bridge (Claude), $bridge (Codex), or ask Gemini to bridge.";
@@ -711,60 +822,7 @@ function buildWebviewHtml(webview) {
           }).join("");
       }
 
-      // AI Usage & Context Windows
-      const usage = state.usage || {};
-      const tools = usage.tools || [];
-      document.getElementById("usageUpdated").textContent = usage.collected_at ? ("Synced " + fmtTime(usage.collected_at)) : "";
-      const usageRow = document.getElementById("usageRow");
-      if (tools.length === 0) {
-        usageRow.innerHTML = '<div class="empty">No local AI usage telemetry detected yet.</div>';
-      } else {
-        usageRow.innerHTML = tools.map((u) => {
-          const planTag = u.plan ? (' · ' + u.plan) : '';
-          const modelLabel = u.model ? (u.model + planTag) : (u.available ? 'active' : 'no recent log');
-          let body = "";
-          if (!u.available) {
-            body = '<div class="small-muted">No recent local session log detected.</div>';
-          } else {
-            if (u.context_limit) {
-              const estPrefix = u.estimated ? "~" : "";
-              const ctxText = estPrefix + fmtTokens(u.context_used) + " / " + fmtTokens(u.context_limit) + " (" + Number(u.context_percent || 0).toFixed(1) + "%)";
-              body += renderMeter("Context window", ctxText, u.context_percent);
-            }
-            if (Array.isArray(u.quotas) && u.quotas.length > 0) {
-              for (const q of u.quotas) {
-                const used = Number(q.used_percent || 0);
-                const rem = Number.isFinite(Number(q.remaining_percent))
-                  ? Number(q.remaining_percent)
-                  : Math.max(0, 100 - used);
-                const resetNote = q.resets_at ? (" · resets " + fmtReset(q.resets_at)) : "";
-                body += renderMeter(
-                  q.label || "Usage limit",
-                  used.toFixed(1) + "% used (" + rem.toFixed(0) + "% left)" + resetNote,
-                  used
-                );
-              }
-            } else if (u.agent_id === "claude") {
-              body += '<div class="small-muted">5h/7d % syncs automatically via Claude statusLine on CLI turns.</div>';
-            }
-            const stats = [];
-            if (Number(u.window_5h_tokens || 0) > 0) stats.push("5h: " + fmtTokens(u.window_5h_tokens) + " tok");
-            if (Number(u.window_7d_tokens || 0) > 0) stats.push("7d: " + fmtTokens(u.window_7d_tokens) + " tok");
-            if (Number(u.session_total_tokens || 0) > 0) stats.push("Session: " + fmtTokens(u.session_total_tokens) + " tok");
-            if (Number(u.recent_entries || 0) > 0) stats.push("Recent turns: " + u.recent_entries);
-            if (stats.length > 0) {
-              body += '<div class="small-muted mono">' + esc(stats.join("  |  ")) + '</div>';
-            }
-          }
-          return '<div class="usage-card">' +
-            '<div class="agent-head">' +
-              '<span class="agent-badge ' + agentClass(u.agent_id) + '">' + esc(u.label || u.agent_id) + '</span>' +
-              '<span class="small-muted mono">' + esc(modelLabel) + '</span>' +
-            '</div>' +
-            body +
-          '</div>';
-        }).join("");
-      }
+      renderUsage(state.usage);
 
       // Agents
       const agents = state.agents || [];
@@ -910,6 +968,9 @@ function buildWebviewHtml(webview) {
         render(event.data.state);
       }
     });
+
+    // Keep "updated 2m ago" and passed resets correct between syncs
+    setInterval(() => { if (lastUsage) renderUsage(lastUsage); }, 30000);
 
     vscode.postMessage({ type: "ready" });
   </script>
