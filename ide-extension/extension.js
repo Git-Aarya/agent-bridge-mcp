@@ -40,16 +40,54 @@ function getLiveStatePath() {
   return path.join(getConfig().bridgeDir, "data", "live-state.json");
 }
 
-function readLiveState() {
-  const filePath = getLiveStatePath();
+function readJsonSafe(filePath) {
   try {
     if (!fs.existsSync(filePath)) return null;
     const raw = fs.readFileSync(filePath, "utf8");
-    if (!raw.trim()) return null;
-    return JSON.parse(raw);
+    return raw.trim() ? JSON.parse(raw) : null;
   } catch {
     return null;
   }
+}
+
+function enrichUsageFromCaches(state) {
+  if (!state || typeof state !== "object") return state;
+  const dataDir = path.join(getConfig().bridgeDir, "data");
+  const tools = Array.isArray(state.usage?.tools) ? state.usage.tools : null;
+  if (!tools) return state;
+
+  const caches = [
+    { agentId: "gemini", file: path.join(dataDir, "gemini-usage.json") },
+    { agentId: "claude", file: path.join(dataDir, "claude-usage.json") },
+  ];
+
+  for (const { agentId, file } of caches) {
+    const cached = readJsonSafe(file);
+    if (!cached) continue;
+    const entry = tools.find((t) => t && t.agent_id === agentId);
+    if (!entry) continue;
+    if ((!Array.isArray(entry.quotas) || entry.quotas.length === 0) && Array.isArray(cached.quotas) && cached.quotas.length > 0) {
+      entry.available = true;
+      entry.quotas = cached.quotas;
+      if (cached.model && (!entry.model || entry.model === "gemini" || entry.model === "claude")) {
+        entry.model = cached.model;
+      }
+      if (cached.updated_at) entry.updated_at = cached.updated_at;
+      if (cached.source) entry.source = cached.source;
+    }
+    if (agentId === "claude" && Number.isFinite(Number(cached.context_used)) && !entry.context_used) {
+      entry.context_used = Number(cached.context_used);
+      if (Number.isFinite(Number(cached.context_limit))) entry.context_limit = Number(cached.context_limit);
+      if (Number.isFinite(Number(cached.context_percent))) entry.context_percent = Number(cached.context_percent);
+    }
+  }
+  return state;
+}
+
+function readLiveState() {
+  const filePath = getLiveStatePath();
+  const state = readJsonSafe(filePath);
+  return enrichUsageFromCaches(state);
 }
 
 function runBridgeCtl(args) {
