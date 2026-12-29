@@ -549,6 +549,9 @@ function buildWebviewHtml(webview) {
       color: var(--muted);
     }
 
+    .meter-label span:first-child { flex: none; }
+    .meter-label span:last-child { text-align: right; }
+
     .meter-track {
       width: 100%;
       height: 6px;
@@ -851,7 +854,7 @@ function buildWebviewHtml(webview) {
         : ids.map((id) => '<div class="lane ' + lane(id) + '">' + live.filter((w) => w.agent_id === id).map(card).join("") + '</div>').join(""));
     }
 
-    const OPEN = ["in_progress", "review", "blocked", "pending"];
+    const OPEN = ["review", "in_progress", "blocked", "pending"];
     function renderTasks(tasks) {
       const open = tasks.filter((t) => OPEN.includes(t.status)).sort((a, b) => OPEN.indexOf(a.status) - OPEN.indexOf(b.status) || a.id - b.id);
       const ended = tasks.filter((t) => !OPEN.includes(t.status)).sort((a, b) => Date.parse(b.updated_at || 0) - Date.parse(a.updated_at || 0));
@@ -936,7 +939,7 @@ function buildWebviewHtml(webview) {
             const resetNote = q.resets_at ? (" · resets " + fmtReset(q.resets_at)) : "";
             body += renderMeter(
               q.label || "Usage limit",
-              used.toFixed(1) + "% used (" + rem.toFixed(0) + "% left)" + resetNote,
+              Number(used.toFixed(1)) + "% used (" + rem.toFixed(0) + "% left)" + resetNote,
               used
             );
           }
