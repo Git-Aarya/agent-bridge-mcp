@@ -17,19 +17,24 @@ A lightweight, global, **on-demand** [Model Context Protocol (MCP)](https://mode
 
 - **100% On-Demand (Dormant by Default)**: Normal solo sessions stay completely untouched — no background chatter, no unexpected tool calls, no open tabs.
 - **Auto-Opening IDE Editor Tab**: The moment you trigger collaboration on any project, a live native-themed **Agent Bridge** tab automatically opens right next to your open code files (without stealing typing focus), showing:
-  - **Live AI Usage & Context Windows** separately for **Claude Code**, **Codex**, and **Gemini / Antigravity** (context window progress bars plus exact 5h/7d rate-limit meters & reset times via official sources: **Codex** local session JSONL, **Antigravity** `agy usage --json` cached every 60s, and **Claude Code** documented `/usage` report, asked for at most every 5 minutes without a model request, plus `statusLine` telemetry from terminal sessions). Every reading shows its age and source, and limits whose reset time has passed are hidden.
-  - **Live Alerts & One-Click Review Approval**: highlights unclaimed ready tasks waiting on non-listening peers and adds a one-click **Approve & Unlock** button on `review` tasks
+  - **Live AI Usage & Context Windows** separately for **Claude Code**, **Codex**, and **Gemini / Antigravity** (context window progress bars plus exact 5h/7d rate-limit meters & reset times, asked from each program itself without a model request: **Codex** through its app server every 2 minutes, with its session logs as a fallback, **Antigravity** `agy usage --json` every 60s, and **Claude Code** documented `/usage` report at most every 5 minutes, plus `statusLine` telemetry from terminal sessions). Every reading shows its age and source, and limits whose reset time has passed are hidden.
+  - **Live Alerts & One-Click Review Approval**: highlights unclaimed ready tasks waiting on non-listening peers, agents whose limit runs out in the middle of a task, tasks that went quiet, and agents that are free; adds a one-click **Approve & Unlock** button on `review` tasks and **Take back** on running ones
+  - **Background Workers**: what runs by itself, for how long, how it ended, and a **Stop** button
   - **Session Policy Bar**: displays active session-wide guardrails (`bridge_session(action="start", policy={...})`) automatically attached when workers claim tasks
-  - Connected agents with live `progress_note` updates, delegated tasks, live messages, active file locks, and shared memory — plus one-click **Refresh**, **Terminal Tab**, **Clear**, and **Stop Session** buttons.
+  - Connected agents with who is really listening, live `progress_note` updates, delegated tasks, live messages, active file locks, and shared memory — plus one-click **Refresh**, **Terminal Tab**, **Clear**, and **Stop Session** buttons.
 - **True Multi-Agent Orchestration**:
   - Direct & broadcast messaging with per-agent read receipts (`send_message`, `read_messages` with newest-first history ordering and `include_all_agents` orchestrator audit mode)
-  - Compact-by-default `bridge_status` and `list_tasks` responses (omitting giant instruction blobs; use `get_task` or `compact: false` for full details)
+  - Short answers from every tool: nothing you just sent comes back, a result is delivered once, and empty fields are left out (use `get_task` or `compact: false` for full details)
   - Structured task delegation with subtasks (`parent_task_id`) and DAG dependencies (`depends_on`)
   - Atomic task claiming (`claim_task`) via SQLite `BEGIN IMMEDIATE`, automatically delivering active `session_policy` rules
   - Real-time blocking long-poll (`wait_for_work`, safely capped at `120s` to stay below MCP RPC timeouts) with ~200 ms wakeup, fan-in waiting (`wait_mode: "any" | "all"`), and instant wakeup when a session is stopped
   - Pull-on-demand shared blackboard (`shared_memory`) with zero passive token bloat
   - Cooperative TTL file locks (`file_lock`) with cross-platform path normalization and automatic lock release when bound tasks complete, enter review, fail, or cancel
   - Automatic pruning of dead-PID and stale duplicate idle agent sessions
+- **Made for Real Limits**: `bridge_status` says what everybody has left. Below 15% the bridge warns, below 5% it gives out no new task (`policy.usage_guard` changes both), and workers see their own limit in every answer that matters. See [Limits, handovers and workers](#limits-handovers-and-workers).
+- **Clean Handovers**: `handover_task` passes one task, or everything an agent has, on with notes and touched files, frees the locks, and tells the old holder to stop.
+- **Background Workers on Request**: `worker` runs a delegated task with the command line program of Codex, Gemini or Claude Code when nobody is listening, with a time limit, a log and a report. Never with a mode that skips permission questions.
+- **Sessions That Stay Yours**: whoever starts later joins. The goal, the folder and the rules of a running session only change when its starter, or `take_over`, says so, and rules of earlier work don't carry over unseen.
 - **Zero-Daemon, Cross-Platform Architecture**: Uses Node 22's built-in `node:sqlite` in WAL mode. Works on **Windows, macOS, and Linux** with no native C++ compilation.
 
 ---
@@ -94,7 +99,29 @@ Want the exact side-by-side layout (**Claude Code** in the left Explorer sidebar
 | **Check online peers, inbox & tasks** | `/bridge status` | `$bridge status` | *"Check bridge status"* |
 | **Stop session & halt all listeners** | `/bridge stop` | `$bridge stop` | *"Stop the bridge"* *(or click **Stop Session** in the tab)* |
 
-> **How live multi-agent sessions work:** Everything runs visibly inside your actual open Claude Code, Codex, and Gemini chat panels (no hidden background sessions). Because an MCP server cannot wake an idle chat box on its own, put the worker panel(s) into `listen` mode **once** at the start of a team session (e.g. `/bridge listen` in Claude and `$bridge listen` in Codex). After that, only talk to your orchestrator panel — the workers automatically pick up tasks, edit files, and bounce replies back and forth until you click **Stop Session** in the **Agent Bridge** editor tab.
+> **How live multi-agent sessions work:** Everything runs visibly inside your actual open Claude Code, Codex, and Gemini chat panels, unless you ask for [background workers](#limits-handovers-and-workers), which the dashboard shows. Because an MCP server cannot wake an idle chat box on its own, put the worker panel(s) into `listen` mode **once** at the start of a team session (e.g. `/bridge listen` in Claude and `$bridge listen` in Codex). After that, only talk to your orchestrator panel — the workers automatically pick up tasks, edit files, and bounce replies back and forth until you click **Stop Session** in the **Agent Bridge** editor tab.
+
+### Limits, handovers and workers
+
+Agents run out of usage in the middle of things. The bridge is built around that:
+
+| What happens | What the bridge does |
+| --- | --- |
+| You delegate to somebody who has little left, or isn't listening | The answer carries `warnings` that say so, and what to do instead |
+| An agent with less than 5% left wants to claim a task | It is refused, so nothing breaks off half way (`force: true` for something tiny) |
+| An agent gets low while it works | Its own answers tell it to finish and hand over; the orchestrator sees an alert |
+| You want work back, or somebody else should go on | `handover_task(task_id=..., to="codex", notes="...")`, or `from_agent="gemini"` for everything it has. Whoever claims it next gets the notes and the files. The old holder is told to stop, and its late updates are refused |
+| Nobody is listening, but the work should go on | `worker(action="start", task_id=..., access="edit", minutes=30)` |
+
+**Background workers** need a delegated task with a `workspace`. They run as a process of their own, at most four at a time, and end when the time is up, when you press **Stop**, or when the session is stopped. The report comes into the task (`review`, or `blocked` if it broke off, with the reason and the files it changed).
+
+| `access` | Codex | Claude Code | Gemini / Antigravity |
+| --- | --- | --- | --- |
+| `read` *(default)* | `--sandbox read-only` | `--permission-mode plan` | `--mode plan` |
+| `edit` | `--sandbox workspace-write` | `--permission-mode acceptEdits` | `--mode accept-edits` |
+| `auto` | `--sandbox workspace-write` | `--permission-mode auto` | `--mode auto` |
+
+Logs are in `data/workers/`. Two workers that may change files don't get the same folder: give each one a `git worktree` of its own.
 
 ### Example: Live 3-Agent Orchestration Loop
 1. **In Claude Code**: `/bridge listen implementer`
@@ -122,7 +149,12 @@ node --no-warnings ctl.mjs start "My goal"          # Start a bridge session fro
 node --no-warnings ctl.mjs status                   # Print current bridge snapshot JSON
 node --no-warnings ctl.mjs stop                     # Stop active bridge session & halt listeners
 node --no-warnings ctl.mjs clear                    # Clear default channel messages, tasks, and memory
+node --no-warnings ctl.mjs handover 12 codex        # Take task 12 back and give it to Codex (default: to whoever created it)
+node --no-warnings ctl.mjs workers                  # List background workers
+node --no-warnings ctl.mjs worker-stop 3            # Stop one background worker (without a number: all)
 ```
+
+After an update (`git pull`), run `npm run setup` again and reload the IDE window. Programs that were already open keep the old version until they are restarted.
 
 ---
 
@@ -137,13 +169,13 @@ In Antigravity / VS Code settings:
 
 ---
 
-## Exposed MCP Tools (`14`)
+## Exposed MCP Tools (`16`)
 
 | Category | Tools |
 | --- | --- |
 | **Session & Presence** | `bridge_session`, `bridge_status`, `register_agent` |
 | **Messaging** | `send_message`, `read_messages` |
-| **Tasks & Orchestration** | `delegate_task`, `list_tasks`, `get_task`, `claim_task`, `update_task`, `wait_for_work` |
+| **Tasks & Orchestration** | `delegate_task`, `list_tasks`, `get_task`, `claim_task`, `update_task`, `handover_task`, `wait_for_work`, `worker` |
 | **Shared State & Safety** | `shared_memory`, `file_lock`, `bridge_cleanup` |
 
 Also exposes MCP resources `bridge://status` and `bridge://tasks`.
@@ -153,7 +185,7 @@ Also exposes MCP resources `bridge://status` and `bridge://tasks`.
 ## Development & Tests
 
 ```bash
-npm test                                  # Spawns 3 concurrent stdio MCP servers + tests IDE extension
+npm test                                  # Concurrent MCP servers, teamwork (limits, handovers, workers), IDE extension
 node --no-warnings watch.mjs              # Standalone live terminal monitor
 node --no-warnings ctl.mjs status|stop    # CLI session control
 ```
