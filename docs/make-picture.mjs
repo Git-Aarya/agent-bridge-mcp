@@ -1,5 +1,5 @@
 // node docs/make-picture.mjs
-// Draws docs/dashboard.png: the real dashboard with an example project, as an animated PNG.
+// Draws docs/live-session.png: the real dashboard with an example project, as an animated PNG.
 // Run it again when the dashboard looks different. Needs Edge or Chrome, and nothing else.
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 import zlib from "node:zlib";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const [WIDTH, HEIGHT, SCALE] = [1200, 1562, 1.5];
+const [WIDTH, HEIGHT, SCALE] = [1200, 1730, 1.5];
 const START = new Date(2026, 0, 14, 10, 24, 0).getTime();
 
 // ---------- the example: a session that has been going on for almost seven hours ----------
@@ -54,10 +54,14 @@ const finished = [
   ["codex", "Offline mode: keep the last forecast"], ["gemini", "Compare the new icons on dark and light"], ["claude", "Decide how long a forecast is kept"],
   ["codex", "Move the settings to the new store"], ["gemini", "Look for dead links"], ["codex", "Forecast shows yesterday's data"],
 ];
+// [minutes ago, from, to, subject, text, task]
 const news = [
-  ["codex", "claude", "Offline mode is ready to review", "It keeps the last forecast for a day. 14 new tests, all pass.", 51],
-  ["claude", "all", "Plan changed", "The week view comes before the widgets. Everybody has enough left for it.", null],
-  ["gemini", "claude", "Icons are fine", "Checked all 48 on dark and light. Two were too thin and are mended.", 45],
+  [5, "codex", "claude", "#51 is ready to review", "The last forecast is kept for a day. 14 new tests, all pass.", 51],
+  [27, "claude", "all", "Plan changed", "The week view comes before the widgets. Everybody has enough left for it.", null],
+  [64, "gemini", "claude", "Icons checked", "All 48 on dark and light. Two were too thin and are mended.", 45],
+  [139, "claude", "codex", "Back again", "My limit has been reset. I take over the review of #38, you go on with #39.", 38],
+  [221, "claude", "codex", "#31 is yours now", "My limit is almost used up. The notes and the open files are in the task.", 31],
+  [318, "gemini", "claude", "No dead links", "Checked all 31 pages.", 12],
 ];
 
 function pictures() {
@@ -117,14 +121,15 @@ function stateAt(now, runs) {
       ...Array.from({ length: 49 }, (_, i) => task(49 - i, ...finished[i % finished.length], "completed", { updated_at: at(-min(12 + i * 8)) })),
     ],
     messages: [
-      ...Array.from({ length: 36 }, (_, i) => ({ from: "codex", to: "claude", subject: "Done", body: "…", created_at: at(-min(390 - i * 10)) })),
-      ...news.map(([from, to, subject, body, task_id], i) => ({ from, to, subject, body, task_id, created_at: at(-min([5, 16, 27][i])) })).reverse(),
+      ...Array.from({ length: 33 }, (_, i) => ({ from: "codex", to: "claude", subject: "Done", body: "…", created_at: at(-min(400 - i * 2)) })),
+      ...news.map(([ago, from, to, subject, body, task_id]) => ({ from, to, subject, body, task_id, created_at: at(-min(ago)) })).reverse(),
       ...(done ? [{ from: "gemini", to: "claude", subject: "#55 is ready to review", body: "Share has no loading state. Everything else in the week view works.", task_id: 55, created_at: at(done) }] : []),
     ].slice(-40),
     locks: [
       lock("codex", "src/week/**", "#50 Week view for small screens"),
       lock("codex", "src/forecast.ts", "#54 Tests for the forecast cache"),
       lock("claude", "CHANGELOG.md", "Notes for 2.0"),
+      lock("codex", "src/map/**", "#53 Halve the time to the first paint"),
     ],
     alerts: [],
     memory: [
@@ -132,6 +137,9 @@ function stateAt(now, runs) {
       memory("plan", "2.0", "claude", "1. Offline mode (in review)  2. Week view (Codex)  3. Faster start (Codex)  4. Widgets  5. Release notes"),
       memory("findings", "week-view", "gemini", "Share has no loading state. Cards overlap below 340 px."),
       memory("decisions", "cache", "claude", "A forecast is kept for ten minutes online, and for a day offline."),
+      memory("findings", "first-paint", "codex", "The map library was loaded on every page."),
+      memory("decisions", "icons", "claude", "Lines are at least 1.5 px wide."),
+      memory("handover", "31", "claude", "Store moved, settings page half done. Next: src/settings/units.ts"),
     ],
   };
 }
@@ -148,7 +156,6 @@ function pageOf({ now, state }) {
     body { padding-top: 58px !important; }
     .tabs { position: fixed; inset: 0 0 auto; height: 42px; background: #181818; border-bottom: 1px solid #2b2b2b; display: flex; font-size: 13px; color: #8b8b8b; z-index: 9; }
     .tabs span { padding: 0 18px; display: flex; align-items: center; gap: 8px; border-right: 1px solid #2b2b2b; }
-    .grid-main .panel-box { max-height: 292px; }
     .tabs .on { background: #1e1e1e; color: #fff; box-shadow: inset 0 2px #a78bfa; }`;
   return mod.exports.html({})
     .replace(/<meta http-equiv[^>]*>/, `<script>{ const Real = Date; const t = ${START + now * 1000}; Date = class extends Real { constructor(...a) { super(...(a.length ? a : [t])); } static now() { return t; } }; }</script>`)
@@ -263,7 +270,7 @@ const take = async (picture, i) => {
 };
 const frames = [];
 for (let i = 0; i < list.length; i += 4) frames.push(...(await Promise.all(list.slice(i, i + 4).map((p, k) => take(p, i + k)))));
-const file = path.join(HERE, "dashboard.png");
+const file = path.join(HERE, "live-session.png");
 fs.writeFileSync(file, animate(frames, frames.map((_, i) => (i === frames.length - 1 ? 3500 : 1700))));
 if (process.env.KEEP) for (const i of [0, list.length - 1]) fs.copyFileSync(path.join(tmp, `${i}.png`), path.join(process.env.KEEP, `frame-${i}.png`));
 fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
