@@ -13,7 +13,7 @@ try {
     const session = store.stopBridgeSession({ agentId: "user", releaseLocks: true });
     console.log(JSON.stringify({ ok: true, session }, null, 2));
   } else if (cmd === "clear") {
-    const channel = rest[0] || "default";
+    const channel = rest[0] || store.getBridgeSession().channel;
     const res = store.cleanup({ action: "clear_channel", agentId: "user", channel });
     store.writeLiveState();
     console.log(JSON.stringify(res, null, 2));
@@ -42,6 +42,8 @@ try {
       store.writeLiveState();
       console.log(JSON.stringify(res, null, 2));
     }
+  } else if (cmd === "report") {
+    console.log(store.sessionReport(rest[0]));
   } else if (cmd === "workers") {
     console.log(JSON.stringify(store.listWorkers({ limit: 20 }), null, 2));
   } else if (cmd === "worker-stop") {
@@ -73,7 +75,7 @@ try {
     );
   } else {
     console.error(
-      "Usage: node --no-warnings ctl.mjs <start [goal]|stop|clear [channel]|approve <task_id>|handover <task_id> [agent]|workers|worker-stop [id]|usage|sync|status>"
+      "Usage: node --no-warnings ctl.mjs <start [goal]|stop|clear [channel]|approve <task_id>|handover <task_id> [agent]|report [channel]|workers|worker-stop [id]|usage|sync|status>"
     );
     process.exitCode = 1;
   }
