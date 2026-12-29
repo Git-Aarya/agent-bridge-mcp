@@ -32,6 +32,22 @@ try {
       store.writeLiveState();
       console.log(JSON.stringify(res, null, 2));
     }
+  } else if (cmd === "handover") {
+    const taskId = Number(rest[0]);
+    if (!Number.isInteger(taskId) || taskId <= 0) {
+      console.error("Usage: node --no-warnings ctl.mjs handover <task_id> [claude|codex|gemini|any]");
+      process.exitCode = 1;
+    } else {
+      const res = store.handoverTasks({ taskId, agentId: "user", to: rest[1] || null, notes: "Taken back by the user." });
+      store.writeLiveState();
+      console.log(JSON.stringify(res, null, 2));
+    }
+  } else if (cmd === "workers") {
+    console.log(JSON.stringify(store.listWorkers({ limit: 20 }), null, 2));
+  } else if (cmd === "worker-stop") {
+    const res = store.stopWorkers({ id: Number(rest[0]) || null });
+    store.writeLiveState();
+    console.log(JSON.stringify(res, null, 2));
   } else if (cmd === "usage") {
     const forceRefresh = rest.includes("--refresh") || rest.includes("-f");
     const agents = store.listAgents({ includeOffline: false });
@@ -57,7 +73,7 @@ try {
     );
   } else {
     console.error(
-      "Usage: node --no-warnings ctl.mjs <start [goal]|stop|clear [channel]|approve <task_id>|usage|sync|status>"
+      "Usage: node --no-warnings ctl.mjs <start [goal]|stop|clear [channel]|approve <task_id>|handover <task_id> [agent]|workers|worker-stop [id]|usage|sync|status>"
     );
     process.exitCode = 1;
   }

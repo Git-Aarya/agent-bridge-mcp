@@ -39,9 +39,25 @@ function render() {
   } else {
     for (const a of agents) {
       console.log(
-        `  ${pad(a.agent_id, 10)} ${pad(a.status, 11)} ${pad(a.role || "-", 16)} pid=${pad(a.pid, 7)} ws=${a.workspace || "-"}`
+        `  ${pad(a.agent_id, 10)} ${pad(a.presence, 11)} ${pad(a.role || "-", 16)} pid=${pad(a.pid, 7)} ws=${a.workspace || "-"}`
       );
     }
+  }
+
+  const workers = store.listWorkers({ limit: 5 });
+  if (workers.length > 0) {
+    console.log("\n-- BACKGROUND WORKERS --");
+    for (const w of workers) {
+      console.log(
+        `  #${pad(w.id, 4)} ${pad(w.agent_id, 8)} ${pad(w.status, 10)} task #${pad(w.task_id, 4)} ${w.running_for ? `for ${w.running_for} of ${w.minutes} min` : `took ${w.took}`}`
+      );
+    }
+  }
+
+  const limits = Object.values(store.allLimits());
+  if (limits.length > 0) {
+    console.log("\n-- LIMITS --");
+    for (const l of limits) console.log(`  ${pad(l.agent_id, 10)} ${l.text}`);
   }
 
   console.log("\n-- TASKS (LATEST 20) --");
