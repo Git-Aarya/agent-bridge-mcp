@@ -1,3 +1,4 @@
+import { clockTime } from "./clock.mjs";
 import { BridgeStore } from "./store.mjs";
 
 const store = new BridgeStore();
@@ -11,7 +12,7 @@ function pad(str, len) {
 
 function shortTime(iso) {
   if (!iso) return "";
-  return new Date(iso).toLocaleTimeString();
+  return clockTime(iso);
 }
 
 function render() {
@@ -31,7 +32,7 @@ function render() {
   }
 
   console.log("=== AGENT BRIDGE LIVE MONITOR ===");
-  console.log(`DB: ${store.dbPath}  |  Updated: ${new Date().toLocaleTimeString()}\n`);
+  console.log(`DB: ${store.dbPath}  |  Updated: ${clockTime(new Date().toISOString())}\n`);
 
   console.log("-- ONLINE AGENTS --");
   if (agents.length === 0) {

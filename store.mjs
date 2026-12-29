@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
+import { timezoneOffset } from "./clock.mjs";
 import { collectAllUsage, readLimits, spanText } from "./usage.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -2091,6 +2092,7 @@ export class BridgeStore {
 
       const payload = {
         exported_at: new Date().toISOString(),
+        timezone_offset: timezoneOffset(),
         db_path: this.dbPath,
         session,
         agents,
