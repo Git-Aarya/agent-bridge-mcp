@@ -172,9 +172,35 @@ const LEADING = `
 - **One folder per writer.** Two agents that change the same folder get in each other's way. Use a \`git worktree\` for each, or give one of them only reading and testing.
 - **Hand over early.** \`handover_task\` as soon as somebody runs low, with notes on what is done, what is open and which files are half finished. \`from_agent\` takes back everything at once. Go on only when the old holder has stopped.
 - **Nobody listening?** \`worker(action="start", task_id=..., access="read"|"edit"|"auto", minutes=...)\` runs a task with that agent's command line program and reports back. Only when the user wants the others to work by themselves. Take a smaller \`model\` for simple checks.
+- **Let the user see it.** The dashboard shows every step of a \`worker\`. Prefer it to helpers inside your own program, which nobody sees: \`agent="claude"\` with a smaller model works too.
+- **Shared memory is for short facts.** \`append\` findings instead of writing everything again, pass \`known_version\` when you read something again, and \`search\` before you ask. Keep \`project/brief\` true: what this project is, how it is tested, what nobody may touch. Every session starts with it.
 - **Check what comes back.** A report is a claim. Look at the changes and run the tests before you approve a task in \`review\`.
 - **Long reports belong into a file** in the workspace. Send the path and three sentences.
 - **Act on \`warnings\` and \`alerts\`** in the answers, and tell the user in one line what you did about them.
+
+## Overtime (\`overtime [hours] <goal>\`)
+
+The user wants the work to go on by itself, also when limits run out. You stay the one who leads.
+
+1. Start a session if none is running. Write the plan: what is left, in order, how each part is checked, when everything is done, and what nobody may do without the user (publishing, deleting, spending). Then \`overtime(action="start", hours=..., access=..., plan=...)\`.
+2. Schedule \`wake_prompt\` once for each time in \`wake_ups\` with your own scheduler (Claude Code: CronCreate with \`recurring=false\`). Without one, the bridge starts you in the background. Tell the user once: the PC has to stay on and awake, and this window open.
+3. Give work to whoever has the most left: large parts to strong models, checks to small ones. Put \`metadata: { run: { access, minutes, model } }\` on tasks, so that they can start by themselves when a limit is back.
+4. Keep the plan true with \`append\` after every finished part. When your own limit gets low, note exactly where you are, hand over what is open, and end your turn. A wake-up brings you back.
+5. On a wake-up: \`overtime(action="status")\` first, then check reports, go on with the plan, and schedule the next wake-ups.
+6. Don't wait for answers. Put questions into shared memory \`overtime/questions\`, take the safe way, and go on with something else.
+7. Everything done, or nothing left that is allowed: \`overtime(action="stop")\`, delete your wake-ups, and tell the user what was done, what wasn't, and the open questions.
+
+## Improve (\`improve\`)
+
+The user wants the bridge itself to learn from this session. Its code is in \`${REPO_DIR.replaceAll("\\", "/")}\`.
+
+1. Run \`node --no-warnings ctl.mjs report\` there: tasks, runs that broke off and why, handovers, and what each tool cost and how often it failed. Add what you saw yourself.
+2. Pick at most five changes. Each needs something that really happened as its reason. Taking something away that got in the way counts as much as adding.
+3. Look at \`git status\` first and leave changes alone that aren't yours. One commit for each change, written the way the user wants their commits. Test with \`npm test\`, never with \`data/bridge.db\`. Changes to the database only add. Take back what makes a test fail.
+4. Never loosen what background agents may do, the limits, or the rule that the bridge sleeps until it is asked for. If that seems needed, propose it instead.
+5. Keep it light: the list of tools and these texts are read by every agent (a test watches the size).
+6. \`npm run setup\` installs it. Push only if the user has said so. What only concerns the current project belongs into its \`project/brief\`, not into the bridge.
+7. Tell the user in a few lines what changed and why, and that open programs need a restart to get it.
 `;
 
 const GEMINI_SKILL = `---
@@ -210,7 +236,7 @@ Only follow this workflow when the user explicitly requests cross-agent collabor
 ${LEADING}`;
 
 const CLAUDE_COMMAND = `---
-description: On-demand multi-agent collaboration with Gemini and Codex via the global agent_bridge MCP (usage: /bridge [orchestrate <goal> | listen [role] | ask <gemini|codex|all> <msg> | status | stop])
+description: On-demand multi-agent collaboration with Gemini and Codex via the global agent_bridge MCP (usage: /bridge [orchestrate <goal> | overtime [hours] <goal> | improve | listen [role] | ask <gemini|codex|all> <msg> | status | stop])
 ---
 
 Activate the global \`agent_bridge\` MCP for this request: \`$ARGUMENTS\`
@@ -232,6 +258,7 @@ Follow these steps based on the user's arguments:
    - Register as \`orchestrator\` with \`register_agent\`, save the plan to \`shared_memory\`, delegate subtasks to \`gemini\` and/or \`codex\` with \`delegate_task\` (passing \`workspace\`, \`files\`, and \`depends_on\`), wait with \`wait_for_work(watch_task_ids=..., wait_mode="all")\`, and synthesize final results.
 6. **If \`handover [to]\` / \`take back <agent>\`**:
    - Pass on what you have, or take back what that agent has, with \`handover_task\` and notes on the state of the work.
+7. **If \`overtime\` or \`improve\`**: follow the part with that name below.
 ${LEADING}`;
 
 const CODEX_SKILL = `---
