@@ -6,6 +6,7 @@ import vm from "node:vm";
 import Module from "node:module";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { parseWindowsOffset, timezoneOffset } from "../clock.mjs";
 
 const require = createRequire(import.meta.url);
 const __filename = fileURLToPath(import.meta.url);
@@ -297,6 +298,19 @@ try {
   for (const id of ["workersRow", "alertsStrip", "tasksList"]) assert.doesNotMatch(at(id), /<img/, id);
   show({ session: { active: true }, workers: [] });
   assert.equal(element("workersBox").style.display, "none");
+
+  // The PC's clock can be ahead of the one built into the editor: times follow the PC
+  const noon = new Date(2026, 5, 15, 12, 0, 0);
+  const oneHourLater = new Date(2026, 5, 15, 13, 0, 0);
+  const builtIn = new Date().getTimezoneOffset();
+  for (const [offset, expected] of [[undefined, noon], [builtIn, noon], [builtIn - 60, oneHourLater]]) {
+    show({ session: { active: true }, exported_at: noon.toISOString(), timezone_offset: offset });
+    assert.equal(element("updatedAt").textContent, "Updated " + expected.toLocaleTimeString());
+  }
+  assert.equal(parseWindowsOffset("    ActiveTimeBias    REG_DWORD    0x1a4"), 420);
+  assert.equal(parseWindowsOffset("    ActiveTimeBias    REG_DWORD    0xffffffc4"), -60);
+  assert.equal(parseWindowsOffset("ERROR: The system was unable to find the key"), null);
+  assert.ok(Number.isInteger(timezoneOffset()));
 
   console.log("PASS: IDE extension on-demand auto-open, live refresh, and dismiss tests passed!");
 } finally {
