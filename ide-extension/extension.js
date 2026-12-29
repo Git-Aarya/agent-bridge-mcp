@@ -65,6 +65,7 @@ function enrichUsageFromCaches(state) {
   const caches = [
     { agentId: "gemini", file: path.join(dataDir, "gemini-usage.json") },
     { agentId: "claude", file: path.join(dataDir, "claude-usage.json") },
+    { agentId: "codex", file: path.join(dataDir, "codex-usage.json") },
   ];
 
   for (const { agentId, file } of caches) {
@@ -75,7 +76,8 @@ function enrichUsageFromCaches(state) {
     const cachedQuotas = liveQuotas(cached.quotas);
     const cachedAt = cached.quotas_updated_at || cached.updated_at || null;
     const cachedSource =
-      cached.quotas_source || cached.source || (agentId === "claude" ? "claude_statusline" : "agy_cli");
+      cached.quotas_source || cached.source ||
+      { claude: "claude_statusline", codex: "codex_app_server", gemini: "agy_cli" }[agentId];
     // Undated limits can come from a bridge process that still runs an older version
     if ((liveQuotas(entry.quotas).length === 0 || !entry.quotas_updated_at) && cachedQuotas.length > 0) {
       entry.available = true;
@@ -86,7 +88,7 @@ function enrichUsageFromCaches(state) {
         entry.model = cached.model;
       }
       if (cached.updated_at) entry.updated_at = cached.updated_at;
-      if (cached.source) entry.source = cached.source;
+      if (cached.source && agentId !== "codex") entry.source = cached.source;
     }
     if (agentId === "claude" && Number(cached.context_used) > 0 && !entry.context_used) {
       entry.context_used = Number(cached.context_used);
@@ -574,6 +576,11 @@ function buildWebviewHtml(webview) {
   <div class="section-title"><span>Connected Agents</span><span id="updatedAt" class="mono"></span></div>
   <div id="agentsRow" class="agents-row"></div>
 
+  <div id="workersBox" style="display:none;">
+    <div class="section-title"><span>Background Workers</span><span id="workerCount" class="mono"></span></div>
+    <div id="workersRow" class="agents-row"></div>
+  </div>
+
   <div class="grid-main">
     <div class="panel-box">
       <div class="section-title"><span>Delegated Tasks</span><span id="taskCount" class="mono">0</span></div>
@@ -669,6 +676,7 @@ function buildWebviewHtml(webview) {
     const QUOTA_SOURCES = {
       claude_usage_command: "from Claude Code /usage",
       claude_statusline: "from CLI statusLine",
+      codex_app_server: "from Codex itself",
       agy_cli: "from agy usage",
       local_log: "from session log",
       agent_reported: "reported by agent",
@@ -800,6 +808,10 @@ function buildWebviewHtml(webview) {
               '<button class="approve" data-approve="' + al.task_id + '">Approve &amp; Unlock</button>' +
             '</div>';
           }
+          if (al.text) {
+            const label = { low_usage: "Limit nearly used up", stalled_task: "Quiet task", idle_agent: "Free agent" }[al.kind] || "Note";
+            return '<div class="alert-bar"><span><strong>' + label + ':</strong> ' + esc(al.text) + '</span></div>';
+          }
           return '<div class="alert-bar">' +
             '<span><strong>Unclaimed ready task:</strong> #' + al.task_id + ' (' + esc(al.title) + ') waiting ' + al.waiting_seconds + 's — <strong>' + esc(al.assigned_to) + '</strong> is ' + esc(al.assignee_status) + ' (not listening)</span>' +
           '</div>';
@@ -833,6 +845,11 @@ function buildWebviewHtml(webview) {
         agentsRow.innerHTML = agents.map((a) => {
           const stCls = a.status === "listening" ? "listening" : a.status === "busy" ? "busy" : "online";
           const taskTag = a.current_task_id ? (" · Task #" + a.current_task_id) : "";
+          // "open" means: the program runs, but nothing reaches it until somebody writes to it
+          const stText = a.presence === "open" ? "not listening" : (a.presence || a.status);
+          const callHtml = a.last_call_at && a.presence !== "listening"
+            ? '<div class="small-muted">Last used the bridge ' + esc(fmtAge(a.last_call_at)) + '</div>'
+            : '';
           const role = a.role ? ("Role: " + esc(a.role)) : "Role: general";
           const ws = a.workspace ? esc(a.workspace) : "";
           const progressHtml = a.progress_note
@@ -842,14 +859,34 @@ function buildWebviewHtml(webview) {
           return '<div class="agent-card">' +
             '<div class="agent-head">' +
               '<span class="agent-badge ' + agentClass(a.agent_id) + '">' + esc(a.display_name || a.agent_id) + '</span>' +
-              '<span class="state-tag ' + stCls + '">' + esc(a.status) + esc(taskTag) + '</span>' +
+              '<span class="state-tag ' + stCls + '">' + esc(stText) + esc(taskTag) + '</span>' +
             '</div>' +
             '<div class="small-muted">' + role + '</div>' +
+            callHtml +
             progressHtml +
             (ws ? '<div class="small-muted mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + ws + '">' + ws + '</div>' : '') +
           '</div>';
         }).join("");
       }
+
+      // Background workers: what runs now, and how the last few ended
+      const workers = (state.workers || []).slice(0, 6);
+      const live = workers.filter((w) => ["starting", "running", "stopping"].includes(w.status));
+      document.getElementById("workersBox").style.display = workers.length > 0 ? "" : "none";
+      document.getElementById("workerCount").textContent = live.length > 0 ? (live.length + " running") : "";
+      document.getElementById("workersRow").innerHTML = workers.map((w) => {
+        const runs = live.includes(w);
+        const time = runs ? ("Running since " + fmtTime(w.started_at) + ", " + w.minutes + " min at most") : ("Took " + (w.took || "?"));
+        return '<div class="agent-card">' +
+          '<div class="agent-head">' +
+            '<span class="agent-badge ' + agentClass(w.agent_id) + '">' + esc(w.agent_id) + ' #' + w.id + '</span>' +
+            '<span class="state-tag ' + (runs ? "busy" : "online") + '">' + esc(w.status.replace("_", " ")) + ' · Task #' + w.task_id + '</span>' +
+          '</div>' +
+          '<div class="small-muted">' + esc(time) + ' · may ' + esc(w.access) + (w.model ? (' · ' + esc(w.model)) : '') + '</div>' +
+          (w.note && !runs ? '<div class="small-muted" title="' + esc(w.note) + '">' + esc(w.note.slice(0, 160)) + '</div>' : '') +
+          (runs ? '<div><button class="danger" data-stop-worker="' + w.id + '">Stop</button></div>' : '') +
+        '</div>';
+      }).join("");
 
       // Tasks
       const tasks = state.tasks || [];
@@ -863,6 +900,12 @@ function buildWebviewHtml(webview) {
           const waitDep = (t.status === "pending" && !t.ready) ? '<span class="pill st-blocked">waiting_deps</span>' : '';
           const approveBtn = t.status === "review"
             ? '<button class="approve" data-approve="' + t.id + '">Approve &amp; Unlock</button>'
+            : (["in_progress", "blocked"].includes(t.status) && t.claimed_by && t.claimed_by !== t.created_by)
+              ? '<button data-take-back="' + t.id + '" title="Give it back to ' + esc(t.created_by) + ' and free its locks">Take back</button>'
+              : '';
+          const passed = (t.metadata && t.metadata.handovers) || [];
+          const passedPill = passed.length > 0
+            ? '<span class="pill" title="' + esc(passed.map((h) => (h.from || "nobody") + " → " + h.to + (h.notes ? ": " + h.notes : "")).join("\\n")) + '">handed over ' + passed.length + '×</span>'
             : '';
           const resultHtml = t.result
             ? '<details><summary>Result &amp; artifacts</summary><div class="body-text">' + esc(t.result) + '</div>' +
@@ -879,7 +922,7 @@ function buildWebviewHtml(webview) {
               '<span>→</span>' +
               '<span class="agent-badge ' + agentClass(t.assigned_to) + '" style="padding:0 6px;font-size:11px;">' + esc(t.assigned_to) + '</span>' +
               '<span class="pill">' + esc(t.priority) + '</span>' +
-              deps + waitDep +
+              deps + waitDep + passedPill +
             '</div>' +
             '<div class="body-text small-muted">' + esc(t.instructions || "").slice(0, 260) + (String(t.instructions || "").length > 260 ? "…" : "") + '</div>' +
             resultHtml +
@@ -960,6 +1003,14 @@ function buildWebviewHtml(webview) {
         if (Number.isInteger(taskId) && taskId > 0) {
           vscode.postMessage({ type: "approveTask", taskId });
         }
+      }
+      const own = e.target && e.target.closest ? e.target.closest("button[data-take-back], button[data-stop-worker]") : null;
+      if (own) {
+        const taskId = Number(own.getAttribute("data-take-back"));
+        const workerId = Number(own.getAttribute("data-stop-worker"));
+        own.disabled = true;
+        if (taskId > 0) vscode.postMessage({ type: "takeBackTask", taskId });
+        else if (workerId > 0) vscode.postMessage({ type: "stopWorker", workerId });
       }
     });
 
@@ -1062,6 +1113,12 @@ function activate(context) {
           const st = readLiveState();
           updateStatusBar(st);
           pushStateToPanel(st);
+        } else if (msg.type === "takeBackTask" && Number.isInteger(msg.taskId)) {
+          await runBridgeCtl(["handover", String(msg.taskId)]);
+          pushStateToPanel(readLiveState());
+        } else if (msg.type === "stopWorker" && Number.isInteger(msg.workerId)) {
+          await runBridgeCtl(["worker-stop", String(msg.workerId)]);
+          pushStateToPanel(readLiveState());
         }
       },
       undefined,
@@ -1173,7 +1230,7 @@ function activate(context) {
       fsWatcher = fs.watch(dataDir, (_eventType, filename) => {
         if (!filename || filename === "live-state.json") {
           setTimeout(checkLiveState, 80);
-        } else if (filename === "claude-usage.json" || filename === "gemini-usage.json") {
+        } else if (["claude-usage.json", "codex-usage.json", "gemini-usage.json"].includes(filename)) {
           scheduleUsageSync();
         }
       });
