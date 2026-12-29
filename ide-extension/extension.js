@@ -486,12 +486,43 @@ function buildWebviewHtml(webview) {
       font-size: 11.5px;
     }
 
-    .usage-grid {
+    /* Claude on the left, Codex in the middle, Gemini on the right, in every row */
+    .lanes {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+      grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: 10px;
-      margin-bottom: 14px;
+      margin-bottom: 16px;
+      align-items: start;
     }
+    .usage-grid.lanes { align-items: stretch; }
+    .lane { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+    .lane-claude { grid-column: 1; }
+    .lane-codex { grid-column: 2; }
+    .lane-gemini { grid-column: 3; }
+    .lane-other { grid-column: 1 / -1; }
+    .lanes > .empty { grid-column: 1 / -1; }
+    @media (max-width: 720px) {
+      .lanes { grid-template-columns: minmax(0, 1fr); }
+      .lanes > * { grid-column: 1 !important; }
+    }
+
+    .link { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 600; white-space: nowrap; color: var(--muted); }
+    .link .dot { background: transparent; border: 1.5px solid currentColor; }
+    .link.on { color: #34d399; }
+    .link.on .dot { background: currentColor; }
+    .link.callable { color: #38bdf8; }
+
+    .worker-card { border-left: 3px solid #fbbf24; }
+    .worker-title { font-weight: 600; overflow-wrap: anywhere; }
+    .worker-now { display: flex; gap: 7px; align-items: baseline; font-size: 12px; overflow-wrap: anywhere; }
+    .worker-now .dot { flex: none; color: #fbbf24; animation: pulse 1.8s infinite; }
+    .steps { margin: 4px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 3px; }
+    .steps li { display: flex; gap: 8px; font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+    .steps .mono { flex: none; opacity: 0.75; }
+    .worker-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .group-title { font-size: 11px; font-weight: 600; color: var(--muted); padding: 2px 0; }
+    .overtime-bar { border-color: rgba(167, 139, 250, 0.45); }
+    @media (prefers-reduced-motion: reduce) { .dot { animation: none !important; } }
 
     .usage-card {
       background: var(--panel);
@@ -562,24 +593,23 @@ function buildWebviewHtml(webview) {
     <div class="actions">
       <button id="btnRefresh" title="Sync from SQLite & local AI usage logs">Refresh</button>
       <button id="btnTerminal" title="Open live CLI monitor in an editor terminal tab">Terminal Tab</button>
-      <button id="btnClear" title="Clear messages, tasks, and memory in default channel">Clear</button>
+      <button id="btnClear" title="Forget the tasks, messages and shared memory of this project. Other projects keep theirs.">Clear Project</button>
       <button id="btnStop" class="danger" title="Stop active session and halt listening peers">Stop Session</button>
     </div>
   </div>
 
   <div id="alertsStrip" class="alerts-strip" style="display:none;"></div>
+  <div id="overtimeBar" class="policy-bar overtime-bar" style="display:none;"></div>
   <div id="policyBar" class="policy-bar" style="display:none;"></div>
 
   <div class="section-title"><span>AI Usage &amp; Context Windows</span><span id="usageUpdated" class="mono"></span></div>
-  <div id="usageRow" class="usage-grid"></div>
+  <div id="usageRow" class="usage-grid lanes"></div>
 
-  <div class="section-title"><span>Connected Agents</span><span id="updatedAt" class="mono"></span></div>
-  <div id="agentsRow" class="agents-row"></div>
+  <div class="section-title"><span>Agents in This Session</span><span id="updatedAt" class="mono"></span></div>
+  <div id="agentsRow" class="lanes"></div>
 
-  <div id="workersBox" style="display:none;">
-    <div class="section-title"><span>Background Workers</span><span id="workerCount" class="mono"></span></div>
-    <div id="workersRow" class="agents-row"></div>
-  </div>
+  <div class="section-title"><span>Working in the Background</span><span id="workerCount" class="mono"></span></div>
+  <div id="workersRow" class="lanes"></div>
 
   <div class="grid-main">
     <div class="panel-box">
@@ -705,18 +735,184 @@ function buildWebviewHtml(webview) {
     }
 
     let lastUsage = null;
+    let lastState = null;
+    const ORDER = ["claude", "codex", "gemini"];
+    const place = (id) => (ORDER.indexOf(id) + 1 || 9);
+    const lane = (id) => "lane-" + (ORDER.includes(id) ? id : "other");
+    const NAMES = { claude: "Claude", codex: "Codex", gemini: "Gemini", bridge: "Bridge", user: "You" };
+    const nameOf = (id) => NAMES[id] || id;
+
+    // Changes only what is different, so that open details and the place in a list stay
+    const drawn = {};
+    function put(id, html) {
+      if (drawn[id] === html) return;
+      drawn[id] = html;
+      const el = document.getElementById(id);
+      const open = el.querySelectorAll ? [...el.querySelectorAll("details[open][data-key]")].map((d) => d.getAttribute("data-key")) : [];
+      const top = el.scrollTop;
+      el.innerHTML = html;
+      if (open.length > 0) {
+        for (const d of el.querySelectorAll("details[data-key]")) d.open = open.includes(d.getAttribute("data-key"));
+      }
+      if (top) el.scrollTop = top;
+    }
+
+    function fmtSpan(ms) {
+      const min = Math.floor(Math.max(0, ms) / 60000);
+      if (min < 1) return Math.floor(Math.max(0, ms) / 1000) + " s";
+      return min < 60 ? min + " min" : Math.floor(min / 60) + " h " + (min % 60) + " min";
+    }
+
+    // Whether an agent can be reached at all
+    function renderLink(id) {
+      const c = ((lastState && lastState.connections) || {})[id];
+      if (!c) return "";
+      const [cls, text, tip] = c.connected > 0
+        ? ["on", "Connected", "Its program is open and has the bridge"]
+        : c.callable
+          ? ["callable", "Can be called", "Its window isn't open, but it can work in the background"]
+          : ["", "Not available", "Neither its window nor its command line program was found"];
+      return '<span class="link ' + cls + '" title="' + esc(tip) + '"><span class="dot"></span>' + text + '</span>';
+    }
+
+    function renderOvertime(ot) {
+      const bar = document.getElementById("overtimeBar");
+      const on = Boolean(ot && ot.active);
+      bar.style.display = on ? "flex" : "none";
+      const last = on && ot.log && ot.log.length ? ot.log[ot.log.length - 1] : null;
+      put("overtimeBar", !on ? "" :
+        '<strong>Overtime</strong><span class="pill">' + esc(nameOf(ot.lead)) + ' leads</span>' +
+        '<span class="pill">until ' + esc(fmtReset(ot.until)) + '</span>' +
+        (ot.next_wake ? '<span class="pill">next wake-up ' + esc(fmtReset(ot.next_wake)) + '</span>' : '') +
+        (last ? '<span class="small-muted">' + esc(fmtTime(last.at) + " · " + last.text) + '</span>' : ''));
+    }
+
+    const PRESENCE = {
+      working: ["busy", "working"], listening: ["listening", "listening"], active: ["online", "active now"],
+      open: ["", "connected, not listening"], offline: ["", "offline"], background: ["", "in the background"],
+    };
+
+    // Only who took part in this session
+    function renderAgents(agents) {
+      put("agentsRow", agents.length === 0
+        ? '<div class="empty">Nobody has used the bridge in this session yet.</div>'
+        : agents.map((a) => {
+          const runs = a.runs || { all: 0, live: 0 };
+          let [cls, text] = PRESENCE[a.presence] || ["online", a.presence || a.status];
+          if (a.presence === "background" && !runs.live) text = "done";
+          if (runs.live && a.presence !== "working") {
+            cls = "busy";
+            if (a.presence === "offline") text = "in the background";
+          }
+          const facts = [];
+          if (a.role) facts.push(a.role);
+          if (a.last_call_at && a.presence !== "listening") facts.push("last used the bridge " + fmtAge(a.last_call_at));
+          if (runs.all > 0) facts.push(runs.all + (runs.all === 1 ? " background run" : " background runs") + (runs.live ? ", " + runs.live + " now" : ""));
+          return '<div class="agent-card ' + lane(a.agent_id) + '">' +
+            '<div class="agent-head">' +
+              '<span class="agent-badge ' + agentClass(a.agent_id) + '">' + esc(nameOf(a.agent_id)) + '</span>' +
+              '<span class="state-tag ' + cls + '">' + esc(text) + (a.current_task_id ? ' · #' + a.current_task_id : '') + '</span>' +
+            '</div>' +
+            (a.progress_note ? '<div>' + esc(a.progress_note) + '</div>' : '') +
+            (facts.length ? '<div class="small-muted">' + esc(facts.join(" · ")) + '</div>' : '') +
+          '</div>';
+        }).join(""));
+    }
+
+    // Only what runs now. How the others ended is in their tasks.
+    function renderWorkers(all) {
+      const live = all.filter((w) => ["starting", "running", "stopping"].includes(w.status));
+      document.getElementById("workerCount").textContent = live.length > 0 ? live.length + " running" : "";
+      const list = (steps) => '<ul class="steps">' +
+        steps.map((s) => '<li><span class="mono">' + esc(fmtTime(s.at)) + '</span><span>' + esc(s.text) + '</span></li>').join("") + '</ul>';
+      const card = (w) => {
+        const past = Date.now() - Date.parse(w.started_at);
+        const act = w.activity || {};
+        const steps = act.steps || [];
+        const now = w.status === "stopping" ? "Is being stopped" : steps.length ? steps[steps.length - 1].text : "Is starting";
+        const part = Math.max(0, Math.min(100, (past / 60000 / (w.minutes || 20)) * 100));
+        return '<div class="agent-card worker-card">' +
+          '<div class="agent-head">' +
+            '<span class="agent-badge ' + agentClass(w.agent_id) + '">' + esc(nameOf(w.agent_id)) + (w.lead ? ' · leads' : '') + '</span>' +
+            '<span class="small-muted mono">' + esc(w.model || "own model") + '</span>' +
+          '</div>' +
+          '<div class="worker-title">#' + w.task_id + ' ' + esc(w.title || "") + '</div>' +
+          (steps.length > 1 ? list(steps.slice(-4, -1)) : '') +
+          '<div class="worker-now"><span class="dot"></span><span>' + esc(now) + '</span></div>' +
+          '<div class="meter-track" title="Time used"><div class="meter-fill ' + meterClass(part) + '" style="width:' + part.toFixed(0) + '%;"></div></div>' +
+          '<div class="worker-foot"><span class="small-muted">' + esc(fmtSpan(past)) + ' of ' + w.minutes + ' min · may ' + esc(w.access) + (w.created_by ? ' · for ' + esc(nameOf(w.created_by)) : '') + '</span>' +
+            '<button class="danger" data-stop-worker="' + w.id + '"' + (w.status === "stopping" ? ' disabled' : '') + '>Stop</button></div>' +
+          (steps.length > 4 ? '<details data-key="w' + w.id + '"><summary>Earlier steps (' + (act.count || steps.length) + ' so far)</summary>' + list(steps.slice(0, -4)) + '</details>' : '') +
+        '</div>';
+      };
+      const ids = [...new Set(live.map((w) => w.agent_id))].sort((a, b) => place(a) - place(b));
+      put("workersRow", live.length === 0
+        ? '<div class="empty">Nobody works in the background right now. What is finished is under Delegated Tasks.</div>'
+        : ids.map((id) => '<div class="lane ' + lane(id) + '">' + live.filter((w) => w.agent_id === id).map(card).join("") + '</div>').join(""));
+    }
+
+    const OPEN = ["in_progress", "review", "blocked", "pending"];
+    function renderTasks(tasks) {
+      const open = tasks.filter((t) => OPEN.includes(t.status)).sort((a, b) => OPEN.indexOf(a.status) - OPEN.indexOf(b.status) || a.id - b.id);
+      const ended = tasks.filter((t) => !OPEN.includes(t.status)).sort((a, b) => Date.parse(b.updated_at || 0) - Date.parse(a.updated_at || 0));
+      document.getElementById("taskCount").textContent = open.length + " open · " + ended.length + " finished";
+      const card = (t) => {
+        const deps = (t.depends_on && t.depends_on.length) ? ('<span class="pill">after #' + t.depends_on.join(', #') + '</span>') : '';
+        const waitDep = (t.status === "pending" && !t.ready) ? '<span class="pill st-blocked">waiting</span>' : '';
+        const approveBtn = t.status === "review"
+          ? '<button class="approve" data-approve="' + t.id + '">Approve</button>'
+          : (["in_progress", "blocked"].includes(t.status) && t.claimed_by && t.claimed_by !== t.created_by)
+            ? '<button data-take-back="' + t.id + '" title="Give it back to ' + esc(t.created_by) + ' and free its locks">Take back</button>'
+            : '';
+        const passed = (t.metadata && t.metadata.handovers) || [];
+        const passedPill = passed.length > 0
+          ? '<span class="pill" title="' + esc(passed.map((h) => (h.from || "nobody") + " → " + h.to + (h.notes ? ": " + h.notes : "")).join("\\n")) + '">handed over ' + passed.length + '×</span>'
+          : '';
+        const run = t.run;
+        const runs = run && ["starting", "running", "stopping"].includes(run.status);
+        const runHtml = !run ? '' : '<div class="small-muted">' +
+          esc(runs ? "Runs in the background now" : "In the background: " + run.status.replace("_", " ") + (run.took ? " after " + run.took : "")) +
+          (run.model ? ' · ' + esc(run.model) : '') + '</div>' +
+          (!runs && run.status !== "finished" && run.note ? '<div class="small-muted" title="' + esc(run.note) + '">' + esc(run.note.slice(0, 220)) + '</div>' : '');
+        const resultHtml = t.result
+          ? '<details data-key="r' + t.id + '"><summary>Result &amp; files</summary><div class="body-text">' + esc(t.result) + '</div>' +
+            ((t.artifacts && t.artifacts.length) ? '<div class="small-muted mono" style="margin-top:4px;">Files: ' + esc(t.artifacts.join(', ')) + '</div>' : '') +
+            '</details>'
+          : '';
+        const what = String(t.instructions || "");
+        return '<div class="task-card">' +
+          '<div class="task-top">' +
+            '<span class="task-title">#' + t.id + ' ' + esc(t.title) + '</span>' +
+            '<div style="display:flex;gap:6px;align-items:center;">' + approveBtn + '<span class="pill st-' + esc(t.status) + '">' + esc(t.status.replace("_", " ")) + '</span></div>' +
+          '</div>' +
+          '<div class="small-muted" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">' +
+            '<span class="agent-badge ' + agentClass(t.created_by) + '" style="padding:0 6px;font-size:11px;">' + esc(nameOf(t.created_by)) + '</span>' +
+            '<span>→</span>' +
+            '<span class="agent-badge ' + agentClass(t.claimed_by || t.assigned_to) + '" style="padding:0 6px;font-size:11px;">' + esc(nameOf(t.claimed_by || t.assigned_to)) + '</span>' +
+            (t.priority && t.priority !== "normal" ? '<span class="pill">' + esc(t.priority) + '</span>' : '') +
+            deps + waitDep + passedPill +
+          '</div>' +
+          runHtml +
+          (what ? '<details data-key="t' + t.id + '"><summary>Task</summary><div class="body-text small-muted">' + esc(what.slice(0, 4000)) + '</div></details>' : '') +
+          resultHtml +
+        '</div>';
+      };
+      put("tasksList", tasks.length === 0
+        ? '<div class="empty">No delegated tasks yet.</div>'
+        : (open.length ? '<div class="group-title">Open</div>' + open.map(card).join("") : '') +
+          (ended.length ? '<div class="group-title">Finished</div>' + ended.map(card).join("") : ''));
+    }
 
     function renderUsage(usageState) {
       const usage = usageState || {};
       lastUsage = usage;
       const tools = usage.tools || [];
       document.getElementById("usageUpdated").textContent = usage.collected_at ? ("Synced " + fmtTime(usage.collected_at)) : "";
-      const usageRow = document.getElementById("usageRow");
       if (tools.length === 0) {
-        usageRow.innerHTML = '<div class="empty">No local AI usage telemetry detected yet.</div>';
+        put("usageRow", '<div class="empty">No local AI usage telemetry detected yet.</div>');
         return;
       }
-      usageRow.innerHTML = tools.map((u) => {
+      put("usageRow", tools.slice().sort((a, b) => place(a.agent_id) - place(b.agent_id)).map((u) => {
         const planTag = u.plan ? (' · ' + u.plan) : '';
         const modelLabel = u.model ? (u.model + planTag) : (u.available ? 'active' : 'no recent log');
         let body = "";
@@ -759,22 +955,27 @@ function buildWebviewHtml(webview) {
             body += '<div class="small-muted mono">' + esc(stats.join("  |  ")) + '</div>';
           }
         }
-        return '<div class="usage-card">' +
+        return '<div class="usage-card ' + lane(u.agent_id) + '">' +
           '<div class="agent-head">' +
             '<span class="agent-badge ' + agentClass(u.agent_id) + '">' + esc(u.label || u.agent_id) + '</span>' +
-            '<span class="small-muted mono">' + esc(modelLabel) + '</span>' +
+            renderLink(u.agent_id) +
           '</div>' +
+          '<div class="small-muted mono">' + esc(modelLabel) + '</div>' +
           body +
         '</div>';
-      }).join("");
+      }).join(""));
     }
 
     function render(state) {
       clockShift = state && Number.isFinite(state.timezone_offset)
         ? (new Date().getTimezoneOffset() - state.timezone_offset) * 60000
         : 0;
+      lastState = state;
       if (!state) {
         lastUsage = null;
+        for (const id of Object.keys(drawn)) delete drawn[id];
+        document.getElementById("overtimeBar").style.display = "none";
+        document.getElementById("workersRow").innerHTML = "";
         document.getElementById("sessionPill").className = "status-pill inactive";
         document.getElementById("sessionLabel").textContent = "Dormant";
         document.getElementById("sessionMeta").textContent = "No bridge activity yet. Invoke /bridge (Claude), $bridge (Codex), or ask Gemini to bridge.";
@@ -797,9 +998,9 @@ function buildWebviewHtml(webview) {
 
       const metaParts = [];
       if (sess.goal) metaParts.push("Goal: " + sess.goal);
-      if (sess.workspace) metaParts.push("Workspace: " + sess.workspace);
-      if (sess.channel) metaParts.push("Channel: #" + sess.channel);
-      if (sess.started_by) metaParts.push("Started by: " + sess.started_by);
+      if (sess.project && sess.project.name) metaParts.push("Project: " + sess.project.name);
+      if (sess.workspace) metaParts.push("Folder: " + sess.workspace);
+      if (sess.started_by) metaParts.push("Started by: " + nameOf(sess.started_by));
       document.getElementById("sessionMeta").textContent = metaParts.join("  |  ") || (active ? "Bridge active" : "Dormant until requested");
 
       // Alerts strip
@@ -845,108 +1046,18 @@ function buildWebviewHtml(webview) {
 
       renderUsage(state.usage);
 
-      // Agents
-      const agents = state.agents || [];
-      const agentsRow = document.getElementById("agentsRow");
-      if (agents.length === 0) {
-        agentsRow.innerHTML = '<div class="empty">No agents online right now.</div>';
-      } else {
-        agentsRow.innerHTML = agents.map((a) => {
-          const stCls = a.status === "listening" ? "listening" : a.status === "busy" ? "busy" : "online";
-          const taskTag = a.current_task_id ? (" · Task #" + a.current_task_id) : "";
-          // "open" means: the program runs, but nothing reaches it until somebody writes to it
-          const stText = a.presence === "open" ? "not listening" : (a.presence || a.status);
-          const callHtml = a.last_call_at && a.presence !== "listening"
-            ? '<div class="small-muted">Last used the bridge ' + esc(fmtAge(a.last_call_at)) + '</div>'
-            : '';
-          const role = a.role ? ("Role: " + esc(a.role)) : "Role: general";
-          const ws = a.workspace ? esc(a.workspace) : "";
-          const progressHtml = a.progress_note
-            ? '<div class="small-muted" style="color:var(--fg);">' + esc(a.progress_note) +
-              (a.progress_updated_at ? (' <span class="mono small-muted">(' + fmtTime(a.progress_updated_at) + ')</span>') : '') + '</div>'
-            : '';
-          return '<div class="agent-card">' +
-            '<div class="agent-head">' +
-              '<span class="agent-badge ' + agentClass(a.agent_id) + '">' + esc(a.display_name || a.agent_id) + '</span>' +
-              '<span class="state-tag ' + stCls + '">' + esc(stText) + esc(taskTag) + '</span>' +
-            '</div>' +
-            '<div class="small-muted">' + role + '</div>' +
-            callHtml +
-            progressHtml +
-            (ws ? '<div class="small-muted mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + ws + '">' + ws + '</div>' : '') +
-          '</div>';
-        }).join("");
-      }
-
-      // Background workers: what runs now, and how the last few ended
-      const workers = (state.workers || []).slice(0, 6);
-      const live = workers.filter((w) => ["starting", "running", "stopping"].includes(w.status));
-      document.getElementById("workersBox").style.display = workers.length > 0 ? "" : "none";
-      document.getElementById("workerCount").textContent = live.length > 0 ? (live.length + " running") : "";
-      document.getElementById("workersRow").innerHTML = workers.map((w) => {
-        const runs = live.includes(w);
-        const time = runs ? ("Running since " + fmtTime(w.started_at) + ", " + w.minutes + " min at most") : ("Took " + (w.took || "?"));
-        return '<div class="agent-card">' +
-          '<div class="agent-head">' +
-            '<span class="agent-badge ' + agentClass(w.agent_id) + '">' + esc(w.agent_id) + ' #' + w.id + '</span>' +
-            '<span class="state-tag ' + (runs ? "busy" : "online") + '">' + esc(w.status.replace("_", " ")) + ' · Task #' + w.task_id + '</span>' +
-          '</div>' +
-          '<div class="small-muted">' + esc(time) + ' · may ' + esc(w.access) + (w.model ? (' · ' + esc(w.model)) : '') + '</div>' +
-          (w.note && !runs ? '<div class="small-muted" title="' + esc(w.note) + '">' + esc(w.note.slice(0, 160)) + '</div>' : '') +
-          (runs ? '<div><button class="danger" data-stop-worker="' + w.id + '">Stop</button></div>' : '') +
-        '</div>';
-      }).join("");
-
-      // Tasks
-      const tasks = state.tasks || [];
-      document.getElementById("taskCount").textContent = String(tasks.length);
-      const tasksList = document.getElementById("tasksList");
-      if (tasks.length === 0) {
-        tasksList.innerHTML = '<div class="empty">No delegated tasks yet.</div>';
-      } else {
-        tasksList.innerHTML = tasks.map((t) => {
-          const deps = (t.depends_on && t.depends_on.length) ? ('<span class="pill">deps: #' + t.depends_on.join(', #') + '</span>') : '';
-          const waitDep = (t.status === "pending" && !t.ready) ? '<span class="pill st-blocked">waiting_deps</span>' : '';
-          const approveBtn = t.status === "review"
-            ? '<button class="approve" data-approve="' + t.id + '">Approve &amp; Unlock</button>'
-            : (["in_progress", "blocked"].includes(t.status) && t.claimed_by && t.claimed_by !== t.created_by)
-              ? '<button data-take-back="' + t.id + '" title="Give it back to ' + esc(t.created_by) + ' and free its locks">Take back</button>'
-              : '';
-          const passed = (t.metadata && t.metadata.handovers) || [];
-          const passedPill = passed.length > 0
-            ? '<span class="pill" title="' + esc(passed.map((h) => (h.from || "nobody") + " → " + h.to + (h.notes ? ": " + h.notes : "")).join("\\n")) + '">handed over ' + passed.length + '×</span>'
-            : '';
-          const resultHtml = t.result
-            ? '<details><summary>Result &amp; artifacts</summary><div class="body-text">' + esc(t.result) + '</div>' +
-              ((t.artifacts && t.artifacts.length) ? '<div class="small-muted mono" style="margin-top:4px;">Files: ' + esc(t.artifacts.join(', ')) + '</div>' : '') +
-              '</details>'
-            : '';
-          return '<div class="task-card">' +
-            '<div class="task-top">' +
-              '<span class="task-title">#' + t.id + ' ' + esc(t.title) + '</span>' +
-              '<div style="display:flex;gap:6px;align-items:center;">' + approveBtn + '<span class="pill st-' + esc(t.status) + '">' + esc(t.status) + '</span></div>' +
-            '</div>' +
-            '<div class="small-muted" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">' +
-              '<span class="agent-badge ' + agentClass(t.created_by) + '" style="padding:0 6px;font-size:11px;">' + esc(t.created_by) + '</span>' +
-              '<span>→</span>' +
-              '<span class="agent-badge ' + agentClass(t.assigned_to) + '" style="padding:0 6px;font-size:11px;">' + esc(t.assigned_to) + '</span>' +
-              '<span class="pill">' + esc(t.priority) + '</span>' +
-              deps + waitDep + passedPill +
-            '</div>' +
-            '<div class="body-text small-muted">' + esc(t.instructions || "").slice(0, 260) + (String(t.instructions || "").length > 260 ? "…" : "") + '</div>' +
-            resultHtml +
-          '</div>';
-        }).join("");
-      }
+      renderOvertime(sess.overtime);
+      renderAgents(state.agents || []);
+      renderWorkers(state.workers || []);
+      renderTasks(state.tasks || []);
 
       // Messages
       const msgs = (state.messages || []).slice().reverse();
       document.getElementById("msgCount").textContent = String(msgs.length);
-      const msgsList = document.getElementById("msgsList");
       if (msgs.length === 0) {
-        msgsList.innerHTML = '<div class="empty">No messages yet.</div>';
+        put("msgsList", '<div class="empty">No messages yet.</div>');
       } else {
-        msgsList.innerHTML = msgs.map((m) => {
+        put("msgsList", msgs.map((m) => {
           const subj = m.subject ? ('<strong>' + esc(m.subject) + '</strong>') : '';
           const taskRef = m.task_id ? ('<span class="pill">task #' + m.task_id + '</span>') : '';
           return '<div class="msg-card">' +
@@ -962,7 +1073,7 @@ function buildWebviewHtml(webview) {
             (subj ? '<div style="margin-bottom:2px;">' + subj + '</div>' : '') +
             '<div class="body-text">' + esc(m.body) + '</div>' +
           '</div>';
-        }).join("");
+        }).join(""));
       }
 
       // File Locks
@@ -984,19 +1095,18 @@ function buildWebviewHtml(webview) {
       // Shared Memory
       const mem = state.memory || [];
       document.getElementById("memCount").textContent = String(mem.length);
-      const memList = document.getElementById("memList");
       if (mem.length === 0) {
-        memList.innerHTML = '<div class="empty">Shared memory is empty.</div>';
+        put("memList", '<div class="empty">Shared memory is empty.</div>');
       } else {
-        memList.innerHTML = mem.map((m) =>
+        put("memList", mem.map((m) =>
           '<div class="kv-card">' +
             '<div style="display:flex;justify-content:space-between;gap:8px;align-items:center;">' +
               '<span class="mono"><strong>' + esc(m.namespace) + '/' + esc(m.key) + '</strong></span>' +
               '<span class="small-muted">by ' + esc(m.updated_by) + '</span>' +
             '</div>' +
-            '<details><summary>Show value (' + String(m.value || "").length + ' chars)</summary><div class="body-text mono">' + esc(m.value) + '</div></details>' +
+            '<details data-key="m' + esc(m.namespace + "/" + m.key) + '"><summary>Show value (' + String(m.value || "").length + ' chars)</summary><div class="body-text mono">' + esc(m.value) + '</div></details>' +
           '</div>'
-        ).join("");
+        ).join(""));
       }
     }
 
@@ -1029,8 +1139,14 @@ function buildWebviewHtml(webview) {
       }
     });
 
-    // Keep "updated 2m ago" and passed resets correct between syncs
-    setInterval(() => { if (lastUsage) renderUsage(lastUsage); }, 30000);
+    // Keep "updated 2m ago", passed resets and running times correct between syncs
+    setInterval(() => {
+      if (lastUsage) renderUsage(lastUsage);
+      if (lastState) {
+        renderAgents(lastState.agents || []);
+        renderWorkers(lastState.workers || []);
+      }
+    }, 5000);
 
     vscode.postMessage({ type: "ready" });
   </script>
@@ -1192,10 +1308,8 @@ function activate(context) {
     const isActive = Boolean(state.session.active);
     const startedAt = state.session.started_at || null;
 
-    if (seq !== lastSeq) {
-      lastSeq = seq;
-      pushStateToPanel(state);
-    }
+    lastSeq = seq;
+    pushStateToPanel(state);
 
     // Auto-open ONLY when an active bridge session fires a new trigger and the tab is not already open!
     if (isActive && triggerSeq > lastTriggerSeq) {
@@ -1296,7 +1410,7 @@ function activate(context) {
     vscode.commands.registerCommand("agentBridge.clearChannel", async () => {
       await runBridgeCtl(["clear"]);
       pushStateToPanel(readLiveState());
-      vscode.window.showInformationMessage("Agent Bridge channel cleared.");
+      vscode.window.showInformationMessage("Agent Bridge: this project was cleared.");
     })
   );
 }
