@@ -1,51 +1,36 @@
-# Agent Bridge MCP
+<div align="center">
 
-A lightweight, global, **on-demand** [Model Context Protocol (MCP)](https://modelcontextprotocol.io) bridge and auto-opening IDE dashboard that connects **Claude Code**, **Gemini / Antigravity**, and **Codex** side by side across **any project** on your machine — with zero per-project setup and no background daemon to run.
+# Agent Bridge
 
-```text
-  Claude Code (claude) ──┐
-  Gemini / AGY (gemini) ─┼──▶ stdio MCP (server.mjs) ──▶ SQLite WAL (data/bridge.db)
-  Codex (codex) ─────────┘                                      │
-                                                                ▼ (on-demand trigger)
-                                                   IDE Editor Tab Dashboard
-                                                (opens automatically next to code)
-```
+**Claude Code, Codex and Gemini work on your project together, and you watch them do it.**
 
----
+[![License: MIT](https://img.shields.io/badge/license-MIT-a78bfa)](./LICENSE)
+[![Node 22.5 or newer](https://img.shields.io/badge/node-%E2%89%A5%2022.5-34d399)](https://nodejs.org)
+[![Windows, macOS, Linux](https://img.shields.io/badge/Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-60a5fa)](#get-started)
+[![MCP](https://img.shields.io/badge/Model%20Context%20Protocol-e07a5f)](https://modelcontextprotocol.io)
 
-## Features
+[Get started](#get-started) · [Commands](#commands) · [Background agents](#background-agents) · [Overtime](#overtime) · [Reference](#reference)
 
-- **100% On-Demand (Dormant by Default)**: Normal solo sessions stay completely untouched — no background chatter, no unexpected tool calls, no open tabs.
-- **Auto-Opening IDE Editor Tab**: The moment you trigger collaboration on any project, a live native-themed **Agent Bridge** tab automatically opens right next to your open code files (without stealing typing focus), showing:
-  - **Live AI Usage & Context Windows** separately for **Claude Code**, **Codex**, and **Gemini / Antigravity** (context window progress bars plus exact 5h/7d rate-limit meters & reset times, asked from each program itself without a model request: **Codex** through its app server every 2 minutes, with its session logs as a fallback, **Antigravity** `agy usage --json` every 60s, and **Claude Code** documented `/usage` report at most every 5 minutes, plus `statusLine` telemetry from terminal sessions). Every reading shows its age and source, and limits whose reset time has passed are hidden.
-  - **Live Alerts & One-Click Review Approval**: highlights unclaimed ready tasks waiting on non-listening peers, agents whose limit runs out in the middle of a task, tasks that went quiet, and agents that are free; adds a one-click **Approve & Unlock** button on `review` tasks and **Take back** on running ones
-  - **One Column per AI**: Claude on the left, Codex in the middle, Gemini on the right, in every row: limits and whether it is connected, what it does in this session, and what works for it in the background
-  - **Working in the Background, live**: every step of each background agent as it happens ("Reads store.mjs", "Runs npm test"), the time it has used, and a **Stop** button. When it is done, it moves to the tasks with its result
-  - **Session Policy Bar**: displays active session-wide guardrails (`bridge_session(action="start", policy={...})`) automatically attached when workers claim tasks
-  - Who took part in this session and who is really listening, live `progress_note` updates, open and finished tasks, messages, file locks, and shared memory — plus one-click **Refresh**, **Terminal Tab**, **Clear Project**, and **Stop Session**
-- **Every Project on Its Own**: tasks, messages and shared memory belong to the project (a Git repository with all its worktrees, or a folder). A new project starts empty, an old one goes on where it was, and nothing has to be cleared by hand. The session of another project is never ended while somebody works in it.
-- **True Multi-Agent Orchestration**:
-  - Direct & broadcast messaging with per-agent read receipts (`send_message`, `read_messages` with newest-first history ordering and `include_all_agents` orchestrator audit mode)
-  - Short answers from every tool: nothing you just sent comes back, a result is delivered once, and empty fields are left out (use `get_task` or `compact: false` for full details)
-  - Structured task delegation with subtasks (`parent_task_id`) and DAG dependencies (`depends_on`)
-  - Atomic task claiming (`claim_task`) via SQLite `BEGIN IMMEDIATE`, automatically delivering active `session_policy` rules
-  - Real-time blocking long-poll (`wait_for_work`, safely capped at `120s` to stay below MCP RPC timeouts) with ~200 ms wakeup, fan-in waiting (`wait_mode: "any" | "all"`), and instant wakeup when a session is stopped
-  - Pull-on-demand shared memory: `append`, `search`, long entries in parts, nothing sent twice (`known_version`), and nobody overwrites a change they haven't seen. `project/brief` greets every new session
-  - Cooperative TTL file locks (`file_lock`) with cross-platform path normalization and automatic lock release when bound tasks complete, enter review, fail, or cancel
-  - Automatic pruning of dead-PID and stale duplicate idle agent sessions
-- **Made for Real Limits**: `bridge_status` says what everybody has left. Below 15% the bridge warns, below 5% it gives out no new task (`policy.usage_guard` changes both), and workers see their own limit in every answer that matters. See [Limits, handovers and workers](#limits-handovers-and-workers).
-- **Clean Handovers**: `handover_task` passes one task, or everything an agent has, on with notes and touched files, frees the locks, and tells the old holder to stop.
-- **Background Workers on Request**: `worker` runs a delegated task with the command line program of Codex, Gemini or Claude Code when nobody is listening, with a time limit, a log and a report. Never with a mode that skips permission questions.
-- **Overtime**: goes on by itself across usage limits, with wake-ups and backups. See [below](#overtime).
-- **Learns from Use**: `/bridge improve` lets the leading agent improve the bridge with what went wrong in the session.
-- **Sessions That Stay Yours**: whoever starts later joins. The goal, the folder and the rules of a running session only change when its starter, or `take_over`, says so, and rules of earlier work don't carry over unseen.
-- **Zero-Daemon, Cross-Platform Architecture**: Uses Node 22's built-in `node:sqlite` in WAL mode. Works on **Windows, macOS, and Linux** with no native C++ compilation.
+<img src="./docs/dashboard.png" width="900" alt="The Agent Bridge dashboard in an editor tab. Claude, Codex and Gemini each have a column with their limits, their role and the task they are working on. Steps such as 'Runs npm test' appear as they happen, and Codex finishes its task.">
 
----
+<sub>The dashboard while three agents work. The project is an example.</sub>
 
-## Quick Start (3 Commands)
+</div>
 
-**Requirements:** Node.js `>= 22.5.0` and one or more of Antigravity/Gemini, Claude Code, or Codex.
+You already have more than one AI coding tool open. Each one is good at something else, each one has its own limit, and none of them knows what the others do. So you copy text from one chat into the next.
+
+Agent Bridge is an [MCP](https://modelcontextprotocol.io) server that connects them. One agent leads: it splits up the work, hands it out, checks what comes back, and passes tasks on before somebody's limit runs out. Everything they do shows up in one tab of your editor.
+
+- **See everything live.** One column for each AI: what it has left, what it is doing now, and every step of its background work.
+- **Built for usage limits.** The bridge knows what everybody has left, warns in time, and hands unfinished work over with notes instead of losing it.
+- **Works in the background.** Tasks can run with each agent's own command line program, with a time limit and a Stop button.
+- **Goes on overnight.** [Overtime](#overtime) wakes the leading agent when its limit is back.
+- **Every project on its own.** Tasks, messages and shared memory belong to the project. A new one starts empty, an old one goes on where it was.
+- **Asleep until you ask.** In normal sessions no agent touches it. There is no server to keep running, and the data stays in one file on your computer.
+
+## Get started
+
+You need [Node.js](https://nodejs.org) 22.5 or newer, and at least two of Claude Code, Codex, and Gemini / Antigravity.
 
 ```bash
 git clone https://github.com/Git-Aarya/agent-bridge-mcp.git
@@ -54,159 +39,214 @@ npm install
 npm run setup
 ```
 
-Then **reload your IDE window** (`Ctrl+Shift+P` / `Cmd+Shift+P` → **Developer: Reload Window**).
+Then reload your editor: <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> (<kbd>Cmd</kbd> on macOS) → **Developer: Reload Window**. This works in VS Code, Antigravity and Cursor. The setup covers all your projects, so you only do it once.
 
-### What `npm run setup` Does Safely
-- Auto-detects installed clients (or pass `--agents claude,gemini,codex` / `--all`, `--dry-run`, `--skip-extension`).
-- Backs up every touched config file locally into `backups/` (gitignored) before editing.
-- Registers `agent_bridge` in each agent's **global** MCP config with its own `BRIDGE_AGENT_ID`:
-  - **Antigravity / Gemini**: `~/.gemini/config/mcp_config.json` (+ `~/.gemini/settings.json` if present)
-  - **Claude Code**: `~/.claude.json` (+ official `statusLine` telemetry in `~/.claude/settings.json` for live 5h/7d rate-limit percentages from terminal sessions; the `/usage` report needs no setup, only Claude Code 2.1.273 or later in an IDE extension or `~/.local/bin`, or `CLAUDE_BIN` pointing at one)
-  - **Codex**: `~/.codex/config.toml` (`tool_timeout_sec = 360`)
-- Appends a fenced (`<!-- agent-bridge:start -->`) dormant-by-default rule without overwriting your existing `GEMINI.md`, `CLAUDE.md`, or `AGENTS.md`.
-- Installs global on-demand skills/commands: `/bridge` (Claude Code), `$bridge` (Codex), and `bridge` (Antigravity).
-- Installs the zero-dependency `agent-bridge-dashboard` extension into `~/.antigravity-ide/extensions`, `~/.antigravity/extensions`, `~/.vscode/extensions`, and/or `~/.cursor/extensions` (whichever exist) and writes `~/.agent-bridge.json`.
-
-To cleanly remove everything later:
-```bash
-npm run uninstall
-```
-
----
-
-## Optional: 3-Agent Cockpit IDE Layout
-
-Want the exact side-by-side layout (**Claude Code** in the left Explorer sidebar, **Code + auto-opening Agent Bridge tab** in the center, **Codex** in the centered bottom panel, and **Gemini / Antigravity** in the right sidebar)?
+Now try it. Open any project and write in Claude Code:
 
 ```text
-┌───────────────────┬───────────────────────────────────────┬───────────────────┐
-│  Explorer +       │  Code Files  │  Agent Bridge (auto)   │  Gemini / AGY     │
-│  Claude Code      ├───────────────────────────────────────┤  (Right Sidebar)  │
-│  (Left Sidebar)   │  Problems │ Terminal │ Codex (Bottom) │                   │
-└───────────────────┴───────────────────────────────────────┴───────────────────┘
+/bridge orchestrate find and fix the slowest page, Codex does the work and Gemini tests it.
+They may work in the background.
 ```
 
-- **1-Click Profile Import**: Press `Ctrl+Shift+P` (`Cmd+Shift+P` on macOS) → **`Profiles: Import Profile...`** → pick [`ide-setup/agent-bridge-cockpit.code-profile`](./ide-setup/agent-bridge-cockpit.code-profile) (or paste `https://raw.githubusercontent.com/Git-Aarya/agent-bridge-mcp/main/ide-setup/agent-bridge-cockpit.code-profile`).
-- **Keep Your Existing Profile**: See [`ide-setup/LAYOUT.md`](./ide-setup/LAYOUT.md) and [`ide-setup/settings.cockpit.json`](./ide-setup/settings.cockpit.json) for the 30-second manual setup.
+The dashboard opens by itself beside your code.
 
----
+<details>
+<summary><b>What the setup changes, and how to undo it</b></summary>
 
-## Commands Reference (Works in Any Project)
+<br>
 
-### Chat Commands (Shortcuts — Plain English Also Works)
+It finds the agents you have, and backs up every file into `backups/` before it changes it.
 
-| Action | **Claude Code** | **Codex** | **Gemini / Antigravity** |
+| Where | What |
+| --- | --- |
+| Claude Code | The server in `~/.claude.json`, the `/bridge` command, and a `statusLine` in `~/.claude/settings.json` that reads the limits in terminal sessions |
+| Codex | The server in `~/.codex/config.toml` and the `$bridge` skill |
+| Gemini / Antigravity | The server in `~/.gemini/config/mcp_config.json` (and `~/.gemini/settings.json` if you have one) and the `bridge` skill |
+| `CLAUDE.md`, `AGENTS.md`, `GEMINI.md` | A marked block that tells the agent to leave the bridge alone until you ask. Your own text stays |
+| Your editor | The dashboard, as an extension without dependencies |
+
+```bash
+npm run setup -- --dry-run                  # only show what would change
+npm run setup -- --agents claude,gemini     # only some of the agents
+npm run setup -- --all                      # also agents that weren't found
+npm run setup -- --skip-extension           # without the dashboard
+npm run uninstall                           # take all of it out again
+```
+
+After a `git pull`, run `npm run setup` again and reload the editor. Programs that are already open keep the old version until they are restarted.
+
+</details>
+
+## How it works
+
+```mermaid
+flowchart LR
+    you([You]) -->|a goal| lead[Claude Code<br/>leads]
+    lead <--> bridge[(Agent Bridge<br/>tasks, messages,<br/>memory, limits)]
+    bridge <--> codex[Codex<br/>implements]
+    bridge <--> gemini[Gemini<br/>tests]
+    bridge -->|live| tab[Dashboard<br/>in your editor]
+    tab -->|approve, stop,<br/>take back| bridge
+```
+
+Any of the three can lead. The others take part in one of two ways:
+
+| | In their own window | In the background |
+| --- | --- | --- |
+| **How** | You tell them to listen once: `/bridge listen`, `$bridge listen` | The leading agent starts them for a task |
+| **You see** | Their normal chat | Every step in the dashboard |
+| **Good for** | Longer work that you want to talk about | Tests, reviews, and clearly defined tasks |
+
+An MCP server can't wake up a chat that waits for you. That is why somebody who works in their own window has to be told to listen first. After that you only talk to the one who leads.
+
+## Commands
+
+Plain words work as well, for example "use the bridge to let Codex review this".
+
+| | Claude Code | Codex |
+| --- | --- | --- |
+| Lead the others towards a goal | `/bridge orchestrate <goal>` | `$bridge orchestrate <goal>` |
+| Go on across usage limits | `/bridge overtime [hours] <goal>` | `$bridge overtime [hours] <goal>` |
+| Take work from whoever leads | `/bridge listen [role]` | `$bridge listen [role]` |
+| Send a message | `/bridge ask <codex\|gemini\|all> <text>` | `$bridge ask <claude\|gemini\|all> <text>` |
+| Who is there, what is open | `/bridge status` | `$bridge status` |
+| Pass work on, or take it back | `/bridge handover [to]` | `$bridge handover [to]` |
+| Let the bridge learn from the session | `/bridge improve` | `$bridge improve` |
+| Stop everything | `/bridge stop` | `$bridge stop` |
+
+In Gemini / Antigravity, say it in words: "Listen on the bridge as tester", "Stop the bridge".
+
+## Background agents
+
+The leading agent gives a task to Codex, Gemini, or another Claude with a smaller model, and the bridge runs it with that agent's command line program. The dashboard shows each step as it happens. When it is done, the report and the changed files are in the task, and the leading agent is told.
+
+Each run gets one of three levels. None of them skips permission questions: what a level doesn't allow is refused.
+
+| Level | Codex | Claude Code | Gemini / Antigravity |
 | --- | --- | --- | --- |
-| **Enter live worker loop** | `/bridge listen` *(or `/bridge listen implementer`)* | `$bridge listen` *(or `$bridge listen reviewer`)* | *"Listen on the bridge as `<role>`"* |
-| **Lead & orchestrate peers** | `/bridge orchestrate <goal>` | `$bridge orchestrate <goal>` | *"Use the bridge to orchestrate `<goal>` with Claude and Codex"* |
-| **Go on by itself, also overnight** | `/bridge overtime [hours] <goal>` | `$bridge overtime [hours] <goal>` | *"Use the bridge to work overtime on `<goal>`"* |
-| **Improve the bridge after a session** | `/bridge improve` | `$bridge improve` | *"Improve the bridge with what happened"* |
-| **Send a direct / broadcast message** | `/bridge ask <gemini\|codex\|all> <message>` | `$bridge ask <claude\|gemini\|all> <message>` | *"Ask Claude/Codex via the bridge to `<message>`"* |
-| **Check online peers, inbox & tasks** | `/bridge status` | `$bridge status` | *"Check bridge status"* |
-| **Stop session & halt all listeners** | `/bridge stop` | `$bridge stop` | *"Stop the bridge"* *(or click **Stop Session** in the tab)* |
+| `read`: look and report *(default)* | `--sandbox read-only` | `--permission-mode plan` | `--mode plan` |
+| `edit`: change files in the project | `--sandbox workspace-write` | `--permission-mode acceptEdits` | `--mode accept-edits` |
+| `auto`: also decide about commands, within its own rules | `--sandbox workspace-write` | `--permission-mode auto` | `--mode auto` |
 
-> **How live multi-agent sessions work:** Everything runs visibly inside your actual open Claude Code, Codex, and Gemini chat panels, unless you ask for [background workers](#limits-handovers-and-workers), which the dashboard shows. Because an MCP server cannot wake an idle chat box on its own, put the worker panel(s) into `listen` mode **once** at the start of a team session (e.g. `/bridge listen` in Claude and `$bridge listen` in Codex). After that, only talk to your orchestrator panel — the workers automatically pick up tasks, edit files, and bounce replies back and forth until you click **Stop Session** in the **Agent Bridge** editor tab.
+At most four run at once, for 20 minutes each unless the task says otherwise. They stop when the time is up, when you press **Stop**, or when the session ends. Two agents that may change files don't get the same folder at the same time: give each one its own `git worktree`.
 
-### Limits, handovers and workers
+## Usage limits
 
-Agents run out of usage in the middle of things. The bridge is built around that:
+Agents run out in the middle of things. The bridge is built around that:
 
 | What happens | What the bridge does |
 | --- | --- |
-| You delegate to somebody who has little left, or isn't listening | The answer carries `warnings` that say so, and what to do instead |
-| An agent with less than 5% left wants to claim a task | It is refused, so nothing breaks off half way (`force: true` for something tiny) |
-| An agent gets low while it works | Its own answers tell it to finish and hand over; the orchestrator sees an alert |
-| You want work back, or somebody else should go on | `handover_task(task_id=..., to="codex", notes="...")`, or `from_agent="gemini"` for everything it has. Whoever claims it next gets the notes and the files. The old holder is told to stop, and its late updates are refused |
-| Nobody is listening, but the work should go on | `worker(action="start", task_id=..., access="edit", minutes=30)` |
+| Somebody has little left, or isn't listening | It says so when you give them a task, and what to do instead |
+| Below 15 % | It warns that agent and whoever leads |
+| Below 5 % | It gives out no new task, so nothing breaks off half way |
+| Work has to move | It passes on notes and files, frees the locks, and tells the old holder to stop |
 
-**Background workers** need a delegated task with a `workspace`. They run as a process of their own, at most four at a time, and end when the time is up, when you press **Stop**, or when the session is stopped. The report comes into the task (`review`, or `blocked` if it broke off, with the reason and the files it changed).
+The numbers come from the programs themselves, without spending a request on them: Codex's app server, Claude Code's `/usage`, and `agy usage`. The dashboard shows how old each reading is. You can change both percentages with the session's rules: `usage_guard: { warn_below: 15, stop_below: 5 }`.
 
-| `access` | Codex | Claude Code | Gemini / Antigravity |
-| --- | --- | --- | --- |
-| `read` *(default)* | `--sandbox read-only` | `--permission-mode plan` | `--mode plan` |
-| `edit` | `--sandbox workspace-write` | `--permission-mode acceptEdits` | `--mode accept-edits` |
-| `auto` | `--sandbox workspace-write` | `--permission-mode auto` | `--mode auto` |
+## Overtime
 
-Logs are in `data/workers/`. Two workers that may change files don't get the same folder: give each one a `git worktree` of its own.
-
-### Overtime
-
-`/bridge overtime 10 finish the export page` lets the leading agent go on for ten hours, also when its limit runs out in between:
-
-1. It writes a plan into the shared memory and schedules prompts for itself: one shortly after its limit is back, and three backups.
-2. A small process of the bridge keeps watch. It reads everybody's limits every few minutes, and gives waiting tasks to agents whose limit is back.
-3. If the leading agent ran out and hasn't come back 20 minutes after it could have, the bridge starts it in the background, at most six times. `start_lead: false` switches this off.
-
-Background agents never get more than the `access` that overtime was started with. It ends when the time is over, when the plan is done, or with **Stop Session**. The PC has to stay on and awake.
-
-### Example: Live 3-Agent Orchestration Loop
-1. **In Claude Code**: `/bridge listen implementer`
-2. **In Codex**: `$bridge listen reviewer`
-3. **In Gemini**: *"Use the bridge to plan `<feature>`, save the architecture to `shared_memory`, delegate implementation to `claude`, delegate tests & review (with `depends_on`) to `codex`, wait for both via `wait_for_work`, and summarize the results."*
-
-The **Agent Bridge** tab pops open right beside your files automatically. Click **Stop Session** (or run `/bridge stop` / `$bridge stop`) when finished to immediately halt any listening agents and release locks.
-
-### IDE Command Palette Commands (`Ctrl+Shift+P` / `Cmd+Shift+P`)
-- `Agent Bridge: Open Live Dashboard` — Open or focus the live **Agent Bridge** editor tab manually.
-- `Agent Bridge: Open Terminal Monitor in Editor Tab` — Open `watch.mjs` directly inside an editor-area terminal tab.
-- `Agent Bridge: Stop Active Session` — End the active session, release file locks, and wake/halt listening peers.
-- `Agent Bridge: Clear Project` — Forget the messages, tasks, and shared memory of the current project.
-
-### CLI & Setup Commands
-```bash
-npm run setup                                       # Auto-detect & configure all installed agents + IDE extension
-node --no-warnings setup.mjs --agents claude,gemini # Configure specific agents only
-node --no-warnings setup.mjs --all                  # Configure all 3 agents even if config dirs don't exist yet
-node --no-warnings setup.mjs --skip-extension       # Configure MCP/rules/skills only (skip IDE extension)
-node --no-warnings setup.mjs --dry-run              # Preview changes without modifying any files
-npm run uninstall                                   # Cleanly remove all global configs, skills, rules, and extension
-node --no-warnings watch.mjs                        # Standalone live terminal dashboard (add --once for snapshot)
-node --no-warnings ctl.mjs start "My goal"          # Start a bridge session from CLI
-node --no-warnings ctl.mjs status                   # Print current bridge snapshot JSON
-node --no-warnings ctl.mjs stop                     # Stop active bridge session & halt listeners
-node --no-warnings ctl.mjs clear                    # Clear the current project's messages, tasks, and memory
-node --no-warnings ctl.mjs handover 12 codex        # Take task 12 back and give it to Codex (default: to whoever created it)
-node --no-warnings ctl.mjs report                   # What happened in the session: failures, handovers, cost of each tool
-node --no-warnings ctl.mjs workers                  # List background workers
-node --no-warnings ctl.mjs worker-stop 3            # Stop one background worker (without a number: all)
+```text
+/bridge overtime 10 finish the export page
 ```
 
-After an update (`git pull`), run `npm run setup` again and reload the IDE window. Programs that were already open keep the old version until they are restarted.
+The leading agent goes on for ten hours, also when its limit runs out in between:
 
----
+1. It writes a plan into the shared memory, and schedules prompts for itself: one shortly after its limit is back, and three backups.
+2. A small watcher reads everybody's limits every few minutes, and gives waiting tasks to agents whose limit is back.
+3. If the leading agent hasn't come back 20 minutes after it could have, the bridge starts it in the background, at most six times. `start_lead: false` switches that off.
 
-## Editor Tab Settings
+Nobody gets more rights than you started overtime with. It ends with the time, with the plan, or with **Stop Session**. The computer has to stay on and awake.
 
-In Antigravity / VS Code settings:
-- `agentBridge.autoOpenMode`:
-  - `"dashboard"` *(default)* — auto-opens the interactive live Webview tab right next to your open files
-  - `"terminal"` — auto-opens `watch.mjs` directly inside an editor-area terminal tab
-  - `"off"` — manual only (`Ctrl+Shift+P` → **Agent Bridge: Open Live Dashboard**)
-- `agentBridge.bridgeDir`: optional override path (auto-detected from `~/.agent-bridge.json` by default).
+## Shared memory
 
----
+The agents keep a common memory for each project: the plan, findings, decisions. It stays between sessions. They read only what they need, and nothing twice, so it costs little context. Nobody can overwrite a change they haven't seen.
 
-## Exposed MCP Tools (`17`)
+One entry is special: whatever is in `project/brief` greets every new session. It is a good place for how the project is tested and what nobody may touch.
 
-| Category | Tools |
+A project is a Git repository with all its worktrees, or a plain folder. The session of one project is never ended by another while somebody still works in it.
+
+## Reference
+
+<details>
+<summary><b>Dashboard and editor settings</b></summary>
+
+<br>
+
+Commands in the palette (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd>):
+
+- **Agent Bridge: Open Live Dashboard**
+- **Agent Bridge: Open Terminal Monitor in Editor Tab**
+- **Agent Bridge: Stop Active Session** ends the session, frees all locks and stops everybody who listens
+- **Agent Bridge: Clear Project** forgets the tasks, messages and shared memory of the current project
+
+Settings:
+
+- `agentBridge.autoOpenMode`: `"dashboard"` *(default)*, `"terminal"`, or `"off"`
+- `agentBridge.bridgeDir`: where the bridge is, if it isn't found by itself
+
+</details>
+
+<details>
+<summary><b>All three agents side by side: the cockpit layout</b></summary>
+
+<br>
+
+```text
+┌───────────────────┬───────────────────────────────────────┬───────────────────┐
+│  Explorer +       │  Code files  │  Agent Bridge          │  Gemini /         │
+│  Claude Code      ├───────────────────────────────────────┤  Antigravity      │
+│                   │  Problems  │  Terminal  │  Codex      │                   │
+└───────────────────┴───────────────────────────────────────┴───────────────────┘
+```
+
+Run **Profiles: Import Profile...** from the palette and pick [`ide-setup/agent-bridge-cockpit.code-profile`](./ide-setup/agent-bridge-cockpit.code-profile). To keep the profile you have, follow [`ide-setup/LAYOUT.md`](./ide-setup/LAYOUT.md).
+
+</details>
+
+<details>
+<summary><b>Command line</b></summary>
+
+<br>
+
+```bash
+node --no-warnings watch.mjs                   # live view in the terminal (--once for a single look)
+node --no-warnings ctl.mjs status              # everything as JSON
+node --no-warnings ctl.mjs report              # what failed, was handed over, and what each tool cost
+node --no-warnings ctl.mjs start "My goal"     # start a session
+node --no-warnings ctl.mjs stop                # stop it
+node --no-warnings ctl.mjs handover 12 codex   # take task 12 back and give it to Codex
+node --no-warnings ctl.mjs workers             # list background agents
+node --no-warnings ctl.mjs worker-stop 3       # stop one of them (without a number: all)
+node --no-warnings ctl.mjs clear               # forget the current project
+```
+
+</details>
+
+<details>
+<summary><b>The 17 MCP tools</b></summary>
+
+<br>
+
+| | |
 | --- | --- |
-| **Session & Presence** | `bridge_session`, `bridge_status`, `register_agent`, `overtime` |
-| **Messaging** | `send_message`, `read_messages` |
-| **Tasks & Orchestration** | `delegate_task`, `list_tasks`, `get_task`, `claim_task`, `update_task`, `handover_task`, `wait_for_work`, `worker` |
-| **Shared State & Safety** | `shared_memory`, `file_lock`, `bridge_cleanup` |
+| Session | `bridge_session`, `bridge_status`, `register_agent`, `overtime` |
+| Messages | `send_message`, `read_messages` |
+| Tasks | `delegate_task`, `list_tasks`, `get_task`, `claim_task`, `update_task`, `handover_task`, `wait_for_work`, `worker` |
+| Shared | `shared_memory`, `file_lock`, `bridge_cleanup` |
 
-Also exposes MCP resources `bridge://status` and `bridge://tasks`.
+There are two resources as well: `bridge://status` and `bridge://tasks`. Every agent reads this list in every session, so a test keeps it short.
 
----
+</details>
 
-## Development & Tests
+## Development
 
 ```bash
-npm test                                  # Concurrent MCP servers, teamwork (limits, handovers, workers), IDE extension
-node --no-warnings watch.mjs              # Standalone live terminal monitor
-node --no-warnings ctl.mjs status|stop    # CLI session control
+npm test                       # real MCP servers side by side, background agents, the dashboard
+node docs/make-picture.mjs     # draw the picture above again
 ```
+
+Tests use their own database, never `data/bridge.db`. Everything is plain JavaScript on Node's built-in SQLite, so nothing has to be compiled. The server is in `server.mjs`, its data in `store.mjs`, background agents in `worker.mjs`, and the dashboard in `ide-extension/`.
 
 ## License
 
-MIT
+[MIT](./LICENSE)
