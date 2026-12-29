@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { timezoneOffset } from "./clock.mjs";
 import { collectAllUsage, readLimits, spanText } from "./usage.mjs";
+import { findAgentProgram } from "./agent-cli.mjs";
+import { projectOf } from "./project.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -18,6 +20,8 @@ const TOOL_AGENTS = ["claude", "codex", "gemini"];
 const STALLED_AFTER_MS = 20 * 60_000;
 // Longer results stay in the task; the message about it only carries the beginning
 const RESULT_IN_MESSAGE = 1500;
+// Unread messages older than this don't greet a new session
+const OLD_MESSAGE_MS = 6 * 3_600_000;
 
 function clip(text, max) {
   const s = String(text ?? "");
@@ -273,6 +277,24 @@ export class BridgeStore {
         ended_at INTEGER
       );
 
+      CREATE TABLE IF NOT EXISTS projects (
+        channel TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        root TEXT NOT NULL,
+        last_used_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS tool_stats (
+        channel TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        tool TEXT NOT NULL,
+        calls INTEGER NOT NULL DEFAULT 0,
+        errors INTEGER NOT NULL DEFAULT 0,
+        characters INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (channel, agent_id, tool)
+      );
+
       INSERT OR IGNORE INTO bridge_session
         (id, active, goal, started_by, workspace, channel, started_at, updated_at, seq, trigger_seq)
       VALUES (1, 0, '', '', '', 'default', NULL, 0, 0, 0);
@@ -317,6 +339,10 @@ export class BridgeStore {
     this.safeAddColumn("agent_sessions", "usage_json TEXT NOT NULL DEFAULT '{}'");
     this.safeAddColumn("file_locks", "session_id TEXT NOT NULL DEFAULT ''");
     this.safeAddColumn("agent_sessions", "last_call_at INTEGER");
+    this.safeAddColumn("bridge_session", "overtime TEXT NOT NULL DEFAULT '{}'");
+    this.safeAddColumn("shared_memory", "version INTEGER NOT NULL DEFAULT 1");
+    this.safeAddColumn("workers", "activity TEXT NOT NULL DEFAULT '{}'");
+    this.safeAddColumn("workers", "lead INTEGER NOT NULL DEFAULT 0");
   }
 
   close() {
@@ -591,6 +617,49 @@ export class BridgeStore {
           ? { ...r, current_task_id: null, progress_note: "", status: r.status === "busy" ? "idle" : r.status }
           : r
       )
+    );
+  }
+
+  /**
+   * Everybody who used the bridge in this session, also those who left, once per agent: the program
+   * that is most at work, and how many background runs there were.
+   */
+  sessionAgents(session = this.getBridgeSession()) {
+    const since = Date.parse(session.started_at || "");
+    if (!Number.isFinite(since)) return [];
+    const open = new Map(this.listAgents().map((a) => [a.session_id, a]));
+    const rank = ["working", "listening", "active", "open", "offline"];
+    const found = new Map();
+    for (const row of this.db.prepare("SELECT * FROM agent_sessions WHERE last_call_at >= ? ORDER BY last_call_at DESC").all(since)) {
+      const a = open.get(row.session_id) || { ...this.formatSession({ ...row, status: "offline" }), current_task_id: null, progress_note: "" };
+      const best = found.get(a.agent_id);
+      if (!best) found.set(a.agent_id, a);
+      else if (rank.indexOf(a.presence) < rank.indexOf(best.presence)) found.set(a.agent_id, { ...a, role: a.role || best.role });
+    }
+    const runs = this.db
+      .prepare("SELECT agent_id, COUNT(*) AS n, SUM(status IN ('starting', 'running', 'stopping')) AS live FROM workers WHERE channel = ? AND started_at >= ? GROUP BY agent_id")
+      .all(session.channel, since);
+    for (const r of runs) {
+      const a = found.get(r.agent_id) || { agent_id: r.agent_id, display_name: r.agent_id, role: "", presence: "background" };
+      found.set(r.agent_id, { ...a, runs: { all: Number(r.n), live: Number(r.live) } });
+    }
+    return [...found.values()].sort((a, b) => TOOL_AGENTS.indexOf(a.agent_id) - TOOL_AGENTS.indexOf(b.agent_id));
+  }
+
+  /** For each agent: how many of its programs are connected, and whether it can be called from the command line. */
+  connections(agents = this.listAgents()) {
+    if (!(nowMs() - this.programs?.at < 60_000)) {
+      this.programs = { at: nowMs() };
+      for (const id of TOOL_AGENTS) {
+        try {
+          this.programs[id] = Boolean(findAgentProgram(id));
+        } catch {
+          this.programs[id] = false;
+        }
+      }
+    }
+    return Object.fromEntries(
+      TOOL_AGENTS.map((id) => [id, { connected: agents.filter((a) => a.agent_id === id).length, callable: this.programs[id] }])
     );
   }
 
@@ -1492,23 +1561,23 @@ export class BridgeStore {
 
   // -------------------- Background Workers --------------------
 
-  createWorker({ agentId, taskId = null, createdBy, channel = "default", workspace = "", model = "", access = "read", minutes = 20 }) {
+  createWorker({ agentId, taskId = null, createdBy, channel = "default", workspace = "", model = "", access = "read", minutes = 20, lead = false }) {
     return this.withWriteTx(() => {
       const info = this.db
         .prepare(
-          `INSERT INTO workers (agent_id, task_id, channel, created_by, workspace, model, access, minutes, status, started_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?)`
+          `INSERT INTO workers (agent_id, task_id, channel, created_by, workspace, model, access, minutes, lead, status, started_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?)`
         )
         .run(
           normalizeAgentId(agentId), taskId ?? null, normalizeChannel(channel), normalizeAgentId(createdBy),
-          workspace, model || "", access, minutes, nowMs()
+          workspace, model || "", access, minutes, lead ? 1 : 0, nowMs()
         );
       return this.getWorker(Number(info.lastInsertRowid));
     });
   }
 
   updateWorker(id, fields) {
-    const allowed = ["status", "pid", "child_pid", "exit_code", "note", "log_path", "ended_at"];
+    const allowed = ["status", "pid", "child_pid", "exit_code", "note", "log_path", "ended_at", "activity"];
     const names = Object.keys(fields).filter((k) => allowed.includes(k));
     if (names.length === 0) return;
     this.withWriteTx(() => {
@@ -1536,6 +1605,7 @@ export class BridgeStore {
       model: row.model,
       access: row.access,
       minutes: row.minutes,
+      lead: Boolean(row.lead),
       [live ? "running_for" : "took"]: spanText((row.ended_at || nowMs()) - row.started_at),
       exit_code: row.exit_code,
       note: row.note,
@@ -1552,6 +1622,29 @@ export class BridgeStore {
       .prepare(`SELECT * FROM workers ${where} ORDER BY id DESC LIMIT ?`)
       .all(limit)
       .map((r) => this.formatWorker(r));
+  }
+
+  /** Whether somebody who may change files worked in the folder of a worker at the same time. */
+  sharedFolder(id) {
+    return Boolean(
+      this.db
+        .prepare(
+          `SELECT 1 FROM workers me JOIN workers o ON o.id != me.id AND o.workspace = me.workspace AND o.access != 'read'
+           WHERE me.id = ? AND o.started_at <= ? AND (o.ended_at IS NULL OR o.ended_at >= me.started_at)`
+        )
+        .get(id, nowMs())
+    );
+  }
+
+  /** The last background run of a task. */
+  lastRun(taskId) {
+    return this.formatWorker(this.db.prepare("SELECT * FROM workers WHERE task_id = ? ORDER BY id DESC LIMIT 1").get(taskId));
+  }
+
+  /** What a worker did last: { count, steps: [{ at, text }] }. */
+  workerActivity(id) {
+    const row = this.db.prepare("SELECT activity FROM workers WHERE id = ?").get(id);
+    return { count: 0, steps: [], ...safeJsonParse(row?.activity, {}) };
   }
 
   /** A worker whose own process is gone (the PC was restarted, say) can't report any more. */
@@ -1586,30 +1679,44 @@ export class BridgeStore {
 
   // -------------------- Shared Memory (Blackboard) --------------------
 
-  setMemory({ channel = "default", namespace = "general", key, value, agentId }) {
+  /**
+   * `append` adds a line instead of replacing. `ifVersion` only writes when nobody else did since
+   * that version was read; otherwise the answer is { conflict, version }.
+   */
+  setMemory({ channel = "default", namespace = "general", key, value, agentId, append = false, ifVersion = null }) {
     const ts = nowMs();
     const normChannel = normalizeChannel(channel);
     const normNs = String(namespace || "general").trim().toLowerCase() || "general";
     const normAgent = normalizeAgentId(agentId);
-    const serialized = typeof value === "string" ? value : JSON.stringify(value);
+    const given = typeof value === "string" ? value : JSON.stringify(value);
 
     return this.withWriteTx(() => {
+      const old = this.db
+        .prepare("SELECT value, version, updated_by FROM shared_memory WHERE channel = ? AND namespace = ? AND key = ?")
+        .get(normChannel, normNs, key);
+      const oldVersion = Number(old?.version || 0);
+      if (ifVersion !== null && ifVersion !== undefined && ifVersion !== oldVersion) {
+        return { conflict: true, version: oldVersion, updated_by: old?.updated_by || "" };
+      }
+      const serialized = append && old?.value ? `${old.value}\n${given}` : given;
       this.db
         .prepare(
-          `INSERT INTO shared_memory (channel, namespace, key, value, updated_by, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)
+          `INSERT INTO shared_memory (channel, namespace, key, value, updated_by, updated_at, version)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(channel, namespace, key) DO UPDATE SET
              value = excluded.value,
              updated_by = excluded.updated_by,
-             updated_at = excluded.updated_at`
+             updated_at = excluded.updated_at,
+             version = excluded.version`
         )
-        .run(normChannel, normNs, key, serialized, normAgent, ts);
+        .run(normChannel, normNs, key, serialized, normAgent, ts, oldVersion + 1);
 
       const entry = {
         channel: normChannel,
         namespace: normNs,
         key,
         value: serialized,
+        version: oldVersion + 1,
         updated_by: normAgent,
         updated_at: new Date(ts).toISOString(),
       };
@@ -1630,9 +1737,34 @@ export class BridgeStore {
       namespace: row.namespace,
       key: row.key,
       value: row.value,
+      version: Number(row.version),
       updated_by: row.updated_by,
       updated_at: new Date(row.updated_at).toISOString(),
     };
+  }
+
+  /** What a newcomer should know about the project, if somebody wrote it down. */
+  projectBrief(channel) {
+    return clip(this.getMemory({ channel, namespace: "project", key: "brief" })?.value, 1500);
+  }
+
+  /** Entries that contain a text, with the words around it. */
+  searchMemory({ channel = "default", query, limit = 8 }) {
+    const words = String(query || "").toLowerCase().trim();
+    if (!words) return [];
+    const found = [];
+    for (const row of this.db.prepare("SELECT * FROM shared_memory WHERE channel = ? ORDER BY updated_at DESC").all(normalizeChannel(channel))) {
+      const at = row.value.toLowerCase().indexOf(words);
+      if (at < 0 && !`${row.namespace}/${row.key}`.toLowerCase().includes(words)) continue;
+      const from = Math.max(0, at - 80);
+      found.push({
+        entry: `${row.namespace}/${row.key}`,
+        characters: row.value.length,
+        text: `${from > 0 ? "…" : ""}${row.value.slice(from, from + 240).replace(/\s+/g, " ")}`,
+      });
+      if (found.length === limit) break;
+    }
+    return found;
   }
 
   listMemory({ channel = "default", namespace = null } = {}) {
@@ -1649,8 +1781,9 @@ export class BridgeStore {
       channel: row.channel,
       namespace: row.namespace,
       key: row.key,
-      preview: row.value.length > 240 ? `${row.value.slice(0, 240)}...` : row.value,
+      preview: row.value.length > 90 ? `${row.value.slice(0, 90)}…` : row.value,
       length: row.value.length,
+      version: Number(row.version),
       updated_by: row.updated_by,
       updated_at: new Date(row.updated_at).toISOString(),
     }));
@@ -1795,6 +1928,8 @@ export class BridgeStore {
         const msgs = this.db.prepare("DELETE FROM messages WHERE channel = ?").run(normChannel).changes;
         const tasks = this.db.prepare("DELETE FROM tasks WHERE channel = ?").run(normChannel).changes;
         const mem = this.db.prepare("DELETE FROM shared_memory WHERE channel = ?").run(normChannel).changes;
+        this.db.prepare("DELETE FROM workers WHERE channel = ? AND status NOT IN ('starting', 'running', 'stopping')").run(normChannel);
+        this.db.prepare("DELETE FROM tool_stats WHERE channel = ?").run(normChannel);
         this._bumpSessionTx({ autoActivate: false, triggerDashboard: false, ts });
         return { ok: true, action, channel: normChannel, deleted_messages: msgs, deleted_tasks: tasks, deleted_memory: mem };
       }
@@ -1848,6 +1983,66 @@ export class BridgeStore {
       );
   }
 
+  /** The channel of a folder's project, which is noted so that it has a name. */
+  useProject(workspace) {
+    const project = projectOf(workspace);
+    if (!project) return null;
+    this.db
+      .prepare(
+        `INSERT INTO projects (channel, name, root, last_used_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(channel) DO UPDATE SET name = excluded.name, root = excluded.root, last_used_at = excluded.last_used_at`
+      )
+      .run(project.channel, project.name, project.root, nowMs());
+    return project.channel;
+  }
+
+  setOvertime(overtime) {
+    this.withWriteTx(() => {
+      this.db.prepare("UPDATE bridge_session SET overtime = ?, seq = seq + 1, updated_at = ? WHERE id = 1").run(JSON.stringify(overtime || {}), nowMs());
+    });
+    return this.getBridgeSession().overtime;
+  }
+
+  /** Whether others still work in the session, so that another project must not end it. */
+  isBusy(session, sessionId = "") {
+    if (this.listWorkers({ liveOnly: true }).length > 0) return true;
+    return this.listAgents().some((a) => a.session_id !== sessionId && Date.parse(a.last_call_at || "") > Math.max(Date.parse(session.started_at || "") || 0, nowMs() - STALLED_AFTER_MS));
+  }
+
+  /** Counts what each tool costs and how often it fails, for the report of a session. */
+  countCall({ agentId, tool, characters, error = "" }) {
+    this.db
+      .prepare(
+        `INSERT INTO tool_stats (channel, agent_id, tool, calls, errors, characters, last_error) VALUES (?, ?, ?, 1, ?, ?, ?)
+         ON CONFLICT(channel, agent_id, tool) DO UPDATE SET calls = calls + 1, errors = errors + excluded.errors,
+           characters = characters + excluded.characters, last_error = CASE WHEN excluded.last_error = '' THEN last_error ELSE excluded.last_error END`
+      )
+      .run(this.getBridgeSession().channel, agentId, tool, error ? 1 : 0, characters, clip(error, 300));
+  }
+
+  /** What happened in the last session of a project, in few lines: the material for improvements. */
+  sessionReport(channel = this.getBridgeSession().channel) {
+    const session = this.getBridgeSession();
+    const since = session.channel === channel ? Date.parse(session.started_at || "") || 0 : 0;
+    const tasks = this.db.prepare("SELECT * FROM tasks WHERE channel = ? AND updated_at >= ? ORDER BY id").all(channel, since);
+    const runs = this.db.prepare("SELECT * FROM workers WHERE channel = ? AND started_at >= ? ORDER BY id").all(channel, since);
+    const stats = this.db.prepare("SELECT * FROM tool_stats WHERE channel = ? ORDER BY characters DESC").all(channel);
+    const count = (list) => Object.entries(list.reduce((n, x) => ({ ...n, [x.status]: (n[x.status] || 0) + 1 }), {})).map(([k, n]) => `${n} ${k}`).join(", ") || "none";
+    return [
+      `Session: ${session.goal || "no goal"} (${channel}), started ${session.started_at || "never"}, ${session.active ? "still on" : "ended"}`,
+      `Tasks: ${count(tasks)}`,
+      ...tasks.flatMap((t) => {
+        const passed = safeJsonParse(t.metadata, {}).handovers || [];
+        const line = `  #${t.id} ${t.status}, ${t.claimed_by || t.assigned_to}, ${spanText((t.completed_at || t.updated_at) - t.created_at)}: ${clip(t.title, 90)}`;
+        return ["failed", "blocked"].includes(t.status) || passed.length > 0 ? [line, ...passed.map((h) => `     handed over by ${h.from || "nobody"}: ${clip(h.notes, 200)}`)] : t.status === "completed" ? [] : [line];
+      }),
+      `Background runs: ${count(runs)}`,
+      ...runs.filter((w) => w.status !== "finished").map((w) => `  run ${w.id} (${w.agent_id}, task #${w.task_id}) ${w.status} after ${spanText((w.ended_at || nowMs()) - w.started_at)}: ${clip(w.note, 300)}`),
+      "Tools: agent, calls, failed, characters answered",
+      ...stats.map((s) => `  ${s.tool}: ${s.agent_id}, ${s.calls}, ${s.errors}, ${s.characters}${s.last_error ? ` | last error: ${s.last_error}` : ""}`),
+    ].join("\n");
+  }
+
   getBridgeSession() {
     const row = this.db.prepare("SELECT * FROM bridge_session WHERE id = 1").get();
     if (!row) {
@@ -1870,7 +2065,9 @@ export class BridgeStore {
       started_by: row.started_by || "",
       workspace: row.workspace || "",
       channel: row.channel || "default",
+      project: this.db.prepare("SELECT name, root FROM projects WHERE channel = ?").get(row.channel || "default") || null,
       policy: safeJsonParse(row.policy, {}),
+      overtime: safeJsonParse(row.overtime, {}),
       started_at: row.started_at ? new Date(row.started_at).toISOString() : null,
       updated_at: row.updated_at ? new Date(row.updated_at).toISOString() : null,
       seq: Number(row.seq || 0),
@@ -1882,20 +2079,30 @@ export class BridgeStore {
     agentId = "user",
     goal = "",
     workspace = "",
-    channel = "default",
+    channel = "",
     policy = null,
     clearPrevious = false,
     takeOver = false,
+    sessionId = "",
   } = {}) {
     const ts = nowMs();
     const normAgent = normalizeAgentId(agentId, { fallback: "user" });
-    const normChannel = normalizeChannel(channel);
+    const before = this.getBridgeSession();
+    const normChannel = channel
+      ? normalizeChannel(channel)
+      : (workspace && this.useProject(workspace)) || before.channel;
+    // Whoever only listens joins what is going on. Work on another project gets a session of its own.
+    const elsewhere = before.active && before.channel !== normChannel;
+    if (elsewhere && !takeOver && normAgent !== "user") {
+      if (!String(goal || "").trim() || /\blistening\s*$/i.test(goal)) return { ...before, joined: true };
+      if (this.isBusy(before, sessionId)) return { ...before, refused: true };
+    }
 
     const session = this.withWriteTx(() => {
       const cur = this.db.prepare("SELECT * FROM bridge_session WHERE id = 1").get();
       const nextSeq = Number(cur?.seq || 0) + 1;
       const nextTriggerSeq = Number(cur?.trigger_seq || 0) + 1;
-      const running = Boolean(cur?.active);
+      const running = Boolean(cur?.active) && !elsewhere;
 
       // Whoever comes later joins. Only the one who started it (or the user) may change it, unless it
       // was opened by somebody who only listens: then whoever brings a goal leads.
@@ -1926,8 +2133,9 @@ export class BridgeStore {
               `INSERT INTO shared_memory (channel, namespace, key, value, updated_by, updated_at) VALUES (?, 'session', 'previous_policy', ?, ?, ?)
                ON CONFLICT(channel, namespace, key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at`
             )
-            .run(normChannel, JSON.stringify(oldPolicy, null, 2), normAgent, ts);
-          extra.previous_policy = "Not used any more. It is in shared_memory (namespace 'session', key 'previous_policy') if you want it back.";
+            .run(before.channel, JSON.stringify(oldPolicy, null, 2), normAgent, ts);
+          // Those of another project stay there
+          if (before.channel === normChannel) extra.previous_policy = "Not used any more. It is in shared_memory (namespace 'session', key 'previous_policy') if you want it back.";
         }
       }
       if (!running) {
@@ -1935,6 +2143,11 @@ export class BridgeStore {
           .prepare("SELECT COUNT(*) AS n FROM tasks WHERE channel = ? AND status IN ('pending', 'in_progress', 'blocked', 'review')")
           .get(normChannel).n;
         if (open > 0) extra.open_tasks_from_before = Number(open);
+        const old = this.db.prepare("SELECT id FROM messages WHERE channel = ? AND created_at < ?").all(normChannel, ts - OLD_MESSAGE_MS);
+        const read = this.db.prepare("INSERT OR IGNORE INTO message_reads (message_id, agent_id, read_at) VALUES (?, ?, ?)");
+        for (const m of old) for (const id of TOOL_AGENTS) read.run(m.id, id, ts);
+        this.db.prepare("DELETE FROM tool_stats WHERE channel = ?").run(normChannel);
+        this.db.prepare("UPDATE bridge_session SET overtime = '{}' WHERE id = 1").run();
       }
       this.db
         .prepare(
@@ -1966,7 +2179,7 @@ export class BridgeStore {
       this.db
         .prepare(
           `UPDATE bridge_session
-           SET active = 0, updated_at = ?, seq = ?
+           SET active = 0, overtime = '{}', updated_at = ?, seq = ?
            WHERE id = 1`
         )
         .run(ts, nextSeq);
@@ -2068,19 +2281,25 @@ export class BridgeStore {
     try {
       const session = this.getBridgeSession();
       const agents = this.listAgents({ includeOffline: false });
-      const tasks = this.listTasks({ allChannels: true, compact: false, limit: 40 });
+      const since = Date.parse(session.started_at || "") || 0;
+      // Only this session: what is open, and what was finished since it began
+      const tasks = this.listTasks({ channel: session.channel, compact: false, limit: 80 })
+        .filter((t) => OPEN_STATES.includes(t.status) || Date.parse(t.updated_at) >= since)
+        .map((t) => ({ ...t, run: this.lastRun(t.id) }));
       const locks = this.listFileLocks();
-      const workers = this.listWorkers({ limit: 10 });
+      const workers = this.listWorkers({ liveOnly: true }).map((w) => ({
+        ...w, title: tasks.find((t) => t.id === w.task_id)?.title || "", activity: this.workerActivity(w.id),
+      }));
       const usage = collectAllUsage(agents, { allowSyncCli, forceRefresh });
       const alerts = this.computeAlerts(agents, tasks, { limits: this.allLimits(), workers });
       const recentMessages = this.db
-        .prepare("SELECT * FROM messages ORDER BY id DESC LIMIT 40")
-        .all()
+        .prepare("SELECT * FROM messages WHERE channel = ? AND created_at >= ? ORDER BY id DESC LIMIT 40")
+        .all(session.channel, since)
         .reverse()
         .map((r) => this.formatMessage(r, false));
       const memoryRows = this.db
-        .prepare("SELECT * FROM shared_memory ORDER BY updated_at DESC LIMIT 30")
-        .all();
+        .prepare("SELECT * FROM shared_memory WHERE channel = ? ORDER BY updated_at DESC LIMIT 30")
+        .all(session.channel);
       const memory = memoryRows.map((row) => ({
         channel: row.channel,
         namespace: row.namespace,
@@ -2095,7 +2314,8 @@ export class BridgeStore {
         timezone_offset: timezoneOffset(),
         db_path: this.dbPath,
         session,
-        agents,
+        connections: this.connections(agents),
+        agents: this.sessionAgents(session),
         tasks,
         messages: recentMessages,
         locks,
@@ -2181,12 +2401,11 @@ export class BridgeStore {
 
   /** The same picture in few words: this is asked for often, and every answer costs the reader. */
   _shortSnapshot({ agentId, session, agents, unreadCount, activeTasks, locks, memoryKeys, workers, limits, alerts, channel, usage }) {
-    const { policy, updated_at, ...rest } = session;
+    const { policy, updated_at, overtime, project, ...rest } = session;
     const rules = Object.keys(policy || {});
     return {
       you: agentId,
-      bridge_session: { ...rest, ...(rules.length > 0 ? { policy_keys: rules } : {}) },
-      channel,
+      bridge_session: { ...rest, project: project?.name, ...(rules.length > 0 ? { policy_keys: rules } : {}), ...(overtime?.active ? { overtime_until: overtime.until } : {}) },
       online_agents: agents.map((a) => ({
         agent_id: a.agent_id,
         session_id: a.session_id,
@@ -2213,7 +2432,7 @@ export class BridgeStore {
       })),
       workers: workers.map(({ id, agent_id, task_id, status, running_for, minutes }) => ({ id, agent_id, task_id, status, running_for, minutes })),
       file_locks: locks.map((l) => ({ path: l.path, agent_id: l.agent_id, task_id: l.task_id, until: l.expires_at })),
-      shared_memory_keys: memoryKeys.map((m) => `${m.namespace}/${m.key} (${m.length} characters)`),
+      shared_memory_keys: memoryKeys.map((m) => `${m.namespace}/${m.key} (${m.length} characters, v${m.version})`),
       alerts,
       ...(usage ? { usage } : {}),
     };
