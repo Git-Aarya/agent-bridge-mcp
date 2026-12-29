@@ -32,6 +32,8 @@ export function buildPrompt({ agentId, task, workspace, access, minutes, policy 
   return [
     `You are '${agentId}' and work alone in the background on task #${task.id} for '${task.created_by}': ${task.title}`,
     `Folder: ${workspace}\nWork only in this folder.${access === "read" ? " Only read: don't change any file." : ""} You have about ${minutes} minutes. If that isn't enough, stop in time and report what is done and what is open.`,
+    // Gemini ends the whole run without an answer when it asks for a command that nobody can allow
+    agentId === "gemini" && access !== "auto" ? "Shell commands are refused here and would end your run: use only your own tools for reading, searching and editing files." : "",
     rules.length > 0 ? `Rules for everybody:\n${rules.map(([k, v]) => `- ${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("\n")}` : "",
     files.length > 0 ? `Files it is about:\n${files.map((f) => `- ${f}`).join("\n")}` : "",
     handovers.length > 0
