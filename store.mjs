@@ -2,12 +2,30 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { collectAllUsage } from "./usage.mjs";
+import { collectAllUsage, readLimits, spanText } from "./usage.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const DEFAULT_DB_PATH = path.join(__dirname, "data", "bridge.db");
+
+const OPEN_STATES = ["pending", "in_progress", "blocked", "review"];
+const ENDED_STATES = ["completed", "failed", "cancelled"];
+const LIVE_WORKER_STATES = ["starting", "running", "stopping"];
+const TOOL_AGENTS = ["claude", "codex", "gemini"];
+// A task without a sign of life for this long is worth a look
+const STALLED_AFTER_MS = 20 * 60_000;
+// Longer results stay in the task; the message about it only carries the beginning
+const RESULT_IN_MESSAGE = 1500;
+
+function clip(text, max) {
+  const s = String(text ?? "");
+  return s.length > max ? `${s.slice(0, max).trimEnd()}…` : s;
+}
+
+function agoText(ms) {
+  return ms ? `${spanText(nowMs() - ms)} ago` : null;
+}
 
 const AGENT_ALIASES = new Map([
   ["claude", "claude"],
@@ -234,6 +252,26 @@ export class BridgeStore {
         trigger_seq INTEGER NOT NULL DEFAULT 0
       );
 
+      CREATE TABLE IF NOT EXISTS workers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_id TEXT NOT NULL,
+        task_id INTEGER,
+        channel TEXT NOT NULL DEFAULT 'default',
+        created_by TEXT NOT NULL,
+        workspace TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        access TEXT NOT NULL DEFAULT 'read',
+        minutes INTEGER NOT NULL DEFAULT 20,
+        status TEXT NOT NULL DEFAULT 'starting',
+        pid INTEGER,
+        child_pid INTEGER,
+        exit_code INTEGER,
+        note TEXT NOT NULL DEFAULT '',
+        log_path TEXT NOT NULL DEFAULT '',
+        started_at INTEGER NOT NULL,
+        ended_at INTEGER
+      );
+
       INSERT OR IGNORE INTO bridge_session
         (id, active, goal, started_by, workspace, channel, started_at, updated_at, seq, trigger_seq)
       VALUES (1, 0, '', '', '', 'default', NULL, 0, 0, 0);
@@ -277,6 +315,7 @@ export class BridgeStore {
     this.safeAddColumn("agent_sessions", "progress_updated_at INTEGER");
     this.safeAddColumn("agent_sessions", "usage_json TEXT NOT NULL DEFAULT '{}'");
     this.safeAddColumn("file_locks", "session_id TEXT NOT NULL DEFAULT ''");
+    this.safeAddColumn("agent_sessions", "last_call_at INTEGER");
   }
 
   close() {
@@ -430,7 +469,7 @@ export class BridgeStore {
       .prepare("SELECT session_id FROM agent_sessions WHERE session_id = ?")
       .get(sessionId);
     if (!existing) {
-      return this.upsertSession({
+      this.upsertSession({
         sessionId,
         agentId,
         displayName: defaults.displayName || agentId,
@@ -440,11 +479,33 @@ export class BridgeStore {
         pid: defaults.pid ?? process.pid,
       });
     }
+    // The heartbeat only says that the program is open. A tool call says that somebody is at work.
     this.withWriteTx(() => {
       this.db
-        .prepare("UPDATE agent_sessions SET last_seen_at = ? WHERE session_id = ?")
-        .run(ts, sessionId);
+        .prepare(
+          "UPDATE agent_sessions SET last_seen_at = ?, last_call_at = CASE WHEN ? THEN ? ELSE last_call_at END WHERE session_id = ?"
+        )
+        .run(ts, defaults.call ? 1 : 0, ts, sessionId);
     });
+  }
+
+  /**
+   * What an agent is doing: 'listening' (gets messages and tasks at once), 'working', 'active'
+   * (used the bridge just now), 'open' (the program runs, but nothing reaches it until somebody
+   * writes to it) or 'offline'.
+   */
+  presenceOf(row) {
+    if (row.status === "offline") return "offline";
+    if (row.status === "listening") return "listening";
+    const quiet = row.last_call_at ? nowMs() - Number(row.last_call_at) : Infinity;
+    if (row.current_task_id && quiet < STALLED_AFTER_MS) return "working";
+    return quiet < 120_000 ? "active" : "open";
+  }
+
+  /** The state of an agent over all its open programs, best one first. */
+  bestPresence(agentId, agents = this.listAgents()) {
+    const states = agents.filter((a) => a.agent_id === agentId).map((a) => a.presence);
+    return ["listening", "working", "active", "open"].find((s) => states.includes(s)) || "offline";
   }
 
   markSessionOffline(sessionId) {
@@ -533,6 +594,8 @@ export class BridgeStore {
       workspace: row.workspace,
       channel: row.channel,
       status: row.status,
+      presence: this.presenceOf(row),
+      last_call_at: row.last_call_at ? new Date(row.last_call_at).toISOString() : null,
       current_task_id: row.current_task_id,
       progress_note: row.progress_note || "",
       progress_updated_at: row.progress_updated_at
@@ -987,7 +1050,31 @@ export class BridgeStore {
     return formatted;
   }
 
-  claimTask({ taskId, agentId, sessionId = null, force = false }) {
+  /** Below these percentages of a limit the bridge warns, or gives no new task. */
+  usageGuard() {
+    const own = this.getBridgeSession().policy?.usage_guard;
+    const pick = (value, env, fallback) => {
+      const n = Number(value ?? process.env[env] ?? fallback);
+      return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : fallback;
+    };
+    return {
+      warn_below: pick(own?.warn_below, "BRIDGE_WARN_BELOW", 15),
+      stop_below: pick(own?.stop_below, "BRIDGE_STOP_BELOW", 5),
+    };
+  }
+
+  /** Why an agent should not get a new task now, or null. An old reading stops nobody. */
+  usageProblem(limits, guard = this.usageGuard()) {
+    if (!limits || limits.stale) return null;
+    const { label, left_percent: left, resets_in: resets } = limits.lowest;
+    if (left >= guard.warn_below) return null;
+    return {
+      stop: left < guard.stop_below,
+      text: `${limits.agent_id} has ${left} % of its ${label} left${resets ? `, and it resets in ${resets}` : ""}`,
+    };
+  }
+
+  claimTask({ taskId, agentId, sessionId = null, force = false, limits = null }) {
     const normAgent = normalizeAgentId(agentId);
     const ts = nowMs();
 
@@ -1001,7 +1088,7 @@ export class BridgeStore {
         return {
           ok: false,
           error: `Task #${taskId} is currently '${row.status}' (claimed_by: ${row.claimed_by || "none"}). Pass force=true only if intentionally taking over.`,
-          task: this.formatTask(row),
+          task: this.formatTaskSummary(row),
         };
       }
 
@@ -1009,7 +1096,17 @@ export class BridgeStore {
         return {
           ok: false,
           error: `Task #${taskId} is assigned to '${row.assigned_to}', not '${normAgent}'. Pass force=true to override.`,
-          task: this.formatTask(row),
+          task: this.formatTaskSummary(row),
+        };
+      }
+
+      const problem = this.usageProblem(limits);
+      if (problem?.stop && !force) {
+        return {
+          ok: false,
+          low_usage: true,
+          error: `Not claimed: ${problem.text}, so task #${taskId} could break off half way. Leave it for the others, or pass force=true if it is really small.`,
+          task: this.formatTaskSummary(row),
         };
       }
 
@@ -1019,7 +1116,7 @@ export class BridgeStore {
         return {
           ok: false,
           error: `Task #${taskId} is waiting on unfinished dependencies: ${JSON.stringify(depState.pending_dependencies)}`,
-          task: this.formatTask(row),
+          task: this.formatTaskSummary(row),
         };
       }
 
@@ -1048,12 +1145,147 @@ export class BridgeStore {
 
       this._bumpSessionTx({ autoActivate: false, triggerDashboard: false, ts });
       const sess = this.getBridgeSession();
-      const response = { ok: true, task: this.getTask(taskId) };
+      const response = {
+        ok: true,
+        task: this.getTask(taskId, { includeEvents: false, includeMessages: false, includeSubtasks: false }),
+      };
+      const handovers = safeJsonParse(row.metadata, {}).handovers;
+      if (handovers?.length > 0) response.handover = handovers;
+      if (dependsOn.length > 0) {
+        const marks = dependsOn.map(() => "?").join(",");
+        response.finished_before = this.db
+          .prepare(`SELECT id, title, result FROM tasks WHERE id IN (${marks}) ORDER BY id`)
+          .all(...dependsOn)
+          .map((d) => ({ id: d.id, title: d.title, result: clip(d.result, 600) }));
+      }
       if (sess.policy && Object.keys(sess.policy).length > 0) {
         response.session_policy = sess.policy;
       }
       return response;
     });
+  }
+
+  /**
+   * Passes open tasks on without losing what was done: frees the locks and the holder, keeps the
+   * notes for whoever claims the task next, and tells the holder to stop. One task, or everything
+   * that an agent has.
+   */
+  handoverTasks({ taskId = null, fromAgent = null, agentId, to = null, notes = "", files = [], channel = "default" }) {
+    const normAgent = normalizeAgentId(agentId);
+    const ts = nowMs();
+
+    return this.withWriteTx(() => {
+      let rows = [];
+      if (taskId) {
+        const row = this.db.prepare("SELECT * FROM tasks WHERE id = ?").get(taskId);
+        if (!row) return { ok: false, error: `Task #${taskId} not found.` };
+        if (ENDED_STATES.includes(row.status)) {
+          return { ok: false, error: `Task #${taskId} is already '${row.status}'.` };
+        }
+        rows = [row];
+      } else if (fromAgent) {
+        const holder = normalizeAgentId(fromAgent);
+        rows = this.db
+          .prepare(
+            `SELECT * FROM tasks
+             WHERE channel = ? AND status IN ('pending', 'in_progress', 'blocked')
+               AND (claimed_by = ? OR (claimed_by IS NULL AND assigned_to = ?))
+             ORDER BY id`
+          )
+          .all(normalizeChannel(channel), holder, holder);
+      } else {
+        return { ok: false, error: "Say which task (task_id) or whose tasks (from_agent)." };
+      }
+
+      const moved = [];
+      const stopWorkers = this.db.prepare(
+        "UPDATE workers SET status = 'stopping' WHERE task_id = ? AND status IN ('starting', 'running')"
+      );
+      for (const row of rows) {
+        const holder = row.claimed_by || (row.assigned_to !== "any" ? row.assigned_to : null);
+        const next = to ? normalizeAssignee(to) : row.created_by;
+        // What the holder had locked for this task is what it was working on
+        const locked = this.db.prepare("SELECT display_path FROM file_locks WHERE task_id = ?").all(row.id);
+        const touched = [...new Set([...(files || []).map(String), ...locked.map((l) => l.display_path)])];
+        const meta = safeJsonParse(row.metadata, {});
+        const entry = {
+          from: holder,
+          by: normAgent,
+          to: next,
+          at: new Date(ts).toISOString(),
+          was: row.status,
+          notes: notes || "",
+          files: touched,
+        };
+        meta.handovers = [...(Array.isArray(meta.handovers) ? meta.handovers : []), entry].slice(-10);
+
+        const released = this.db.prepare("DELETE FROM file_locks WHERE task_id = ?").run(row.id).changes;
+        const stopped = stopWorkers.run(row.id).changes;
+        this.db
+          .prepare(
+            `UPDATE tasks SET status = 'pending', claimed_by = NULL, assigned_to = ?, metadata = ?, updated_at = ?, completed_at = NULL
+             WHERE id = ?`
+          )
+          .run(next, JSON.stringify(meta), ts, row.id);
+        this.db
+          .prepare("INSERT INTO task_events (task_id, agent_id, event_type, note, created_at) VALUES (?, ?, 'handover', ?, ?)")
+          .run(row.id, normAgent, `${holder || "nobody"} -> ${next}${notes ? ` | ${notes}` : ""}`, ts);
+        this._freeHolders(row.id);
+
+        const tell = (recipient, subject, body) =>
+          this.db
+            .prepare(
+              `INSERT INTO messages (channel, thread_id, reply_to, task_id, sender, recipient, subject, body, priority, metadata, created_at)
+               VALUES (?, ?, NULL, ?, ?, ?, ?, ?, 'high', ?, ?)`
+            )
+            .run(
+              row.channel, `task-${row.id}`, row.id, normAgent, recipient, subject, body,
+              JSON.stringify({ auto_notification: true, task_status: "handover" }), ts
+            );
+        if (next !== "any" && next !== normAgent) {
+          tell(
+            next,
+            `[Task #${row.id} Handover] ${row.title}`,
+            `${holder || "Nobody"} had this task before you. claim_task shows the notes and the files.${notes ? `\n\n${notes}` : ""}`
+          );
+        }
+        if (holder && holder !== normAgent && holder !== next) {
+          tell(
+            holder,
+            `[Task #${row.id} taken back] ${row.title}`,
+            "Stop working on this task and leave its files alone from now on. If a file is half finished, say so in one short message."
+          );
+        }
+        moved.push({ id: row.id, title: row.title, from: holder, to: next, released_locks: released, stopped_workers: stopped, files: touched });
+      }
+
+      this._bumpSessionTx({ autoActivate: false, triggerDashboard: false, ts });
+      return { ok: true, moved };
+    });
+  }
+
+  /** Files that turn out to be touched after a task was passed on belong into its notes. */
+  addHandoverFiles(taskId, files = []) {
+    if (files.length === 0) return;
+    this.withWriteTx(() => {
+      const row = this.db.prepare("SELECT metadata FROM tasks WHERE id = ?").get(taskId);
+      const meta = safeJsonParse(row?.metadata, {});
+      const last = Array.isArray(meta.handovers) ? meta.handovers.at(-1) : null;
+      if (!last) return;
+      last.files = [...new Set([...(last.files || []), ...files])];
+      this.db.prepare("UPDATE tasks SET metadata = ? WHERE id = ?").run(JSON.stringify(meta), taskId);
+    });
+  }
+
+  /** Nobody works on this task any more, so nobody may be shown as working on it. */
+  _freeHolders(taskId, exceptSessionId = "") {
+    this.db
+      .prepare(
+        `UPDATE agent_sessions
+         SET current_task_id = NULL, status = CASE WHEN status = 'busy' THEN 'idle' ELSE status END
+         WHERE current_task_id = ? AND session_id != ?`
+      )
+      .run(taskId, exceptSessionId || "");
   }
 
   updateTask({
@@ -1067,6 +1299,7 @@ export class BridgeStore {
     reassignTo = null,
     notifyCreator = true,
     usage = null,
+    viaWorker = false,
   }) {
     const normAgent = normalizeAgentId(agentId);
     const ts = nowMs();
@@ -1077,8 +1310,20 @@ export class BridgeStore {
         return { ok: false, error: `Task #${taskId} not found.` };
       }
 
-      const nextStatus = status || row.status;
+      const mine = [row.claimed_by, row.assigned_to, row.created_by].includes(normAgent);
+      const handovers = safeJsonParse(row.metadata, {}).handovers;
+      if (!mine && Array.isArray(handovers) && handovers.some((h) => h.from === normAgent)) {
+        return {
+          ok: false,
+          taken_over: true,
+          error: `Task #${taskId} was taken over by '${row.claimed_by || row.assigned_to}'. Stop working on it and leave its files alone.`,
+        };
+      }
+
       const nextAssignee = reassignTo ? normalizeAssignee(reassignTo) : row.assigned_to;
+      // Somebody else can only claim it when it is pending again
+      const passedOn = nextAssignee !== row.assigned_to && ["in_progress", "blocked"].includes(row.status);
+      const nextStatus = status || (passedOn ? "pending" : row.status);
       const nextClaimedBy = reassignTo
         ? (nextStatus === "pending" ? null : row.claimed_by)
         : row.claimed_by || (nextStatus === "in_progress" ? normAgent : null);
@@ -1123,6 +1368,10 @@ export class BridgeStore {
         releasedLocks = this.db
           .prepare("DELETE FROM file_locks WHERE task_id = ?")
           .run(taskId).changes;
+      }
+
+      if ([...ENDED_STATES, "review", "pending"].includes(nextStatus)) {
+        this._freeHolders(taskId, sessionId);
       }
 
       if (sessionId) {
@@ -1174,7 +1423,10 @@ export class BridgeStore {
       if (notifyCreator) {
         const summaryLines = [];
         if (note) summaryLines.push(note);
-        if (result) summaryLines.push(`Result:\n${result}`);
+        if (result) {
+          const cut = String(result).length > RESULT_IN_MESSAGE;
+          summaryLines.push(`Result:\n${clip(result, RESULT_IN_MESSAGE)}${cut ? `\n(The whole result is in get_task ${taskId}.)` : ""}`);
+        }
         const bodyText = summaryLines.join("\n\n") || `Task #${taskId} (${row.title}) is now '${nextStatus}'.`;
 
         if (reassignTo && nextAssignee !== "any" && nextAssignee !== normAgent) {
@@ -1199,8 +1451,7 @@ export class BridgeStore {
 
         if (
           ["completed", "failed", "blocked", "review"].includes(nextStatus) &&
-          row.created_by !== normAgent &&
-          row.created_by !== nextAssignee
+          (viaWorker || (row.created_by !== normAgent && row.created_by !== nextAssignee))
         ) {
           this.db
             .prepare(
@@ -1223,7 +1474,102 @@ export class BridgeStore {
       }
 
       this._bumpSessionTx({ autoActivate: false, triggerDashboard: false, ts });
-      return { ok: true, released_locks: releasedLocks, task: this.getTask(taskId) };
+      const after = this.db.prepare("SELECT * FROM tasks WHERE id = ?").get(taskId);
+      return { ok: true, released_locks: releasedLocks, task: this.formatTaskSummary(after) };
+    });
+  }
+
+  // -------------------- Background Workers --------------------
+
+  createWorker({ agentId, taskId = null, createdBy, channel = "default", workspace = "", model = "", access = "read", minutes = 20 }) {
+    return this.withWriteTx(() => {
+      const info = this.db
+        .prepare(
+          `INSERT INTO workers (agent_id, task_id, channel, created_by, workspace, model, access, minutes, status, started_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?)`
+        )
+        .run(
+          normalizeAgentId(agentId), taskId ?? null, normalizeChannel(channel), normalizeAgentId(createdBy),
+          workspace, model || "", access, minutes, nowMs()
+        );
+      return this.getWorker(Number(info.lastInsertRowid));
+    });
+  }
+
+  updateWorker(id, fields) {
+    const allowed = ["status", "pid", "child_pid", "exit_code", "note", "log_path", "ended_at"];
+    const names = Object.keys(fields).filter((k) => allowed.includes(k));
+    if (names.length === 0) return;
+    this.withWriteTx(() => {
+      this.db
+        .prepare(`UPDATE workers SET ${names.map((n) => `${n} = ?`).join(", ")} WHERE id = ?`)
+        .run(...names.map((n) => fields[n] ?? null), id);
+    });
+  }
+
+  getWorker(id) {
+    return this.formatWorker(this.db.prepare("SELECT * FROM workers WHERE id = ?").get(id));
+  }
+
+  formatWorker(row) {
+    if (!row) return null;
+    const live = LIVE_WORKER_STATES.includes(row.status);
+    return {
+      id: row.id,
+      agent_id: row.agent_id,
+      task_id: row.task_id,
+      status: row.status,
+      channel: row.channel,
+      created_by: row.created_by,
+      workspace: row.workspace,
+      model: row.model,
+      access: row.access,
+      minutes: row.minutes,
+      [live ? "running_for" : "took"]: spanText((row.ended_at || nowMs()) - row.started_at),
+      exit_code: row.exit_code,
+      note: row.note,
+      log_path: row.log_path,
+      started_at: new Date(row.started_at).toISOString(),
+      ended_at: row.ended_at ? new Date(row.ended_at).toISOString() : null,
+    };
+  }
+
+  listWorkers({ liveOnly = false, limit = 20 } = {}) {
+    this.reapWorkers();
+    const where = liveOnly ? "WHERE status IN ('starting', 'running', 'stopping')" : "";
+    return this.db
+      .prepare(`SELECT * FROM workers ${where} ORDER BY id DESC LIMIT ?`)
+      .all(limit)
+      .map((r) => this.formatWorker(r));
+  }
+
+  /** A worker whose own process is gone (the PC was restarted, say) can't report any more. */
+  reapWorkers() {
+    const gone = this.db
+      .prepare("SELECT * FROM workers WHERE status IN ('starting', 'running', 'stopping')")
+      .all()
+      .filter((w) => (w.pid ? !isPidAlive(w.pid) : nowMs() - w.started_at > 60_000));
+    for (const w of gone) {
+      this.updateWorker(w.id, { status: "lost", ended_at: nowMs(), note: "The process ended without a report." });
+      const task = w.task_id && this.db.prepare("SELECT status, claimed_by FROM tasks WHERE id = ?").get(w.task_id);
+      if (task?.status === "in_progress" && task.claimed_by === w.agent_id) {
+        this.updateTask({
+          taskId: w.task_id,
+          agentId: w.agent_id,
+          status: "blocked",
+          note: `Background worker #${w.id} ended without a report. Check its files, then pass the task on with handover_task.`,
+          viaWorker: true,
+        });
+      }
+    }
+  }
+
+  /** Asks workers to stop; each one ends its program within about a second. */
+  stopWorkers({ id = null } = {}) {
+    return this.withWriteTx(() => {
+      const base = "UPDATE workers SET status = 'stopping' WHERE status IN ('starting', 'running')";
+      const info = id ? this.db.prepare(`${base} AND id = ?`).run(id) : this.db.prepare(base).run();
+      return { ok: true, stopping: info.changes };
     });
   }
 
@@ -1463,9 +1809,11 @@ export class BridgeStore {
     const nextActive = autoActivate ? 1 : cur.active;
     const nextStartedAt = !wasActive && nextActive ? ts : cur.started_at;
     const nextStartedBy = !wasActive && nextActive ? actor || cur.started_by : cur.started_by;
-    const nextWorkspace = workspace || cur.workspace;
-    const nextChannel = channel ? normalizeChannel(channel) : cur.channel;
-    const nextGoal = !wasActive && nextActive && goal ? goal : cur.goal || goal || "";
+    // A single task or message must not rename a session that is already running
+    const opening = !wasActive && Boolean(nextActive);
+    const nextWorkspace = opening ? workspace || cur.workspace : cur.workspace || workspace;
+    const nextChannel = opening && channel ? normalizeChannel(channel) : cur.channel;
+    const nextGoal = opening ? goal || "" : cur.goal || goal || "";
     const nextSeq = Number(cur.seq || 0) + 1;
     const nextTriggerSeq = triggerDashboard ? Number(cur.trigger_seq || 0) + 1 : Number(cur.trigger_seq || 0);
 
@@ -1526,24 +1874,57 @@ export class BridgeStore {
     channel = "default",
     policy = null,
     clearPrevious = false,
+    takeOver = false,
   } = {}) {
     const ts = nowMs();
     const normAgent = normalizeAgentId(agentId, { fallback: "user" });
     const normChannel = normalizeChannel(channel);
 
     const session = this.withWriteTx(() => {
+      const cur = this.db.prepare("SELECT * FROM bridge_session WHERE id = 1").get();
+      const nextSeq = Number(cur?.seq || 0) + 1;
+      const nextTriggerSeq = Number(cur?.trigger_seq || 0) + 1;
+      const running = Boolean(cur?.active);
+
+      // Whoever comes later joins. Only the one who started it (or the user) may change it, unless it
+      // was opened by somebody who only listens: then whoever brings a goal leads.
+      const onlyListening = (text) => !String(text || "").trim() || /\blistening\s*$/i.test(text);
+      const leads = onlyListening(cur?.goal) && !onlyListening(goal);
+      if (running && cur.started_by && cur.started_by !== normAgent && normAgent !== "user" && !takeOver && !leads) {
+        this.db
+          .prepare("UPDATE bridge_session SET updated_at = ?, seq = ? WHERE id = 1")
+          .run(ts, nextSeq);
+        return { ...this.getBridgeSession(), joined: true };
+      }
+
       if (clearPrevious) {
         this.db.prepare("DELETE FROM messages WHERE channel = ?").run(normChannel);
         this.db.prepare("DELETE FROM tasks WHERE channel = ?").run(normChannel);
         this.db.prepare("DELETE FROM shared_memory WHERE channel = ?").run(normChannel);
       }
-      const cur = this.db.prepare("SELECT * FROM bridge_session WHERE id = 1").get();
-      const nextSeq = Number(cur?.seq || 0) + 1;
-      const nextTriggerSeq = Number(cur?.trigger_seq || 0) + 1;
-      const nextPolicyJson =
-        policy !== null && policy !== undefined
-          ? JSON.stringify(policy && typeof policy === "object" ? policy : {})
-          : cur?.policy || "{}";
+
+      const extra = {};
+      const oldPolicy = safeJsonParse(cur?.policy, {});
+      let nextPolicy = policy && typeof policy === "object" ? policy : null;
+      if (!nextPolicy) {
+        nextPolicy = running ? oldPolicy : {};
+        // Rules of an earlier piece of work must not steer a new one unseen
+        if (!running && Object.keys(oldPolicy).length > 0) {
+          this.db
+            .prepare(
+              `INSERT INTO shared_memory (channel, namespace, key, value, updated_by, updated_at) VALUES (?, 'session', 'previous_policy', ?, ?, ?)
+               ON CONFLICT(channel, namespace, key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at`
+            )
+            .run(normChannel, JSON.stringify(oldPolicy, null, 2), normAgent, ts);
+          extra.previous_policy = "Not used any more. It is in shared_memory (namespace 'session', key 'previous_policy') if you want it back.";
+        }
+      }
+      if (!running) {
+        const open = this.db
+          .prepare("SELECT COUNT(*) AS n FROM tasks WHERE channel = ? AND status IN ('pending', 'in_progress', 'blocked', 'review')")
+          .get(normChannel).n;
+        if (open > 0) extra.open_tasks_from_before = Number(open);
+      }
       this.db
         .prepare(
           `UPDATE bridge_session
@@ -1551,8 +1932,11 @@ export class BridgeStore {
                started_at = ?, updated_at = ?, seq = ?, trigger_seq = ?
            WHERE id = 1`
         )
-        .run(goal || "", normAgent, workspace || "", normChannel, nextPolicyJson, ts, ts, nextSeq, nextTriggerSeq);
-      return this.getBridgeSession();
+        .run(
+          goal || (running ? cur.goal : ""), normAgent, workspace || (running ? cur.workspace : ""), normChannel,
+          JSON.stringify(nextPolicy), running ? cur.started_at : ts, ts, nextSeq, nextTriggerSeq
+        );
+      return { ...this.getBridgeSession(), ...extra };
     });
 
     this.writeLiveState();
@@ -1565,6 +1949,7 @@ export class BridgeStore {
       if (releaseLocks) {
         this.db.prepare("DELETE FROM file_locks").run();
       }
+      this.db.prepare("UPDATE workers SET status = 'stopping' WHERE status IN ('starting', 'running')").run();
       const cur = this.db.prepare("SELECT * FROM bridge_session WHERE id = 1").get();
       const nextSeq = Number(cur?.seq || 0) + 1;
       this.db
@@ -1581,9 +1966,16 @@ export class BridgeStore {
     return session;
   }
 
-  computeAlerts(agents = [], tasks = [], { unclaimedAfterSec = 30 } = {}) {
+  /** What is left of everybody's limits, as { claude, codex, gemini }. */
+  allLimits() {
+    return Object.fromEntries(TOOL_AGENTS.map((id) => [id, readLimits(id)]).filter(([, l]) => l));
+  }
+
+  computeAlerts(agents = [], tasks = [], { unclaimedAfterSec = 30, limits = {}, workers = [] } = {}) {
     const alerts = [];
     const now = nowMs();
+    const guard = this.usageGuard();
+    const workerTasks = new Set(workers.filter((w) => LIVE_WORKER_STATES.includes(w.status)).map((w) => w.task_id));
     const agentsById = new Map();
     for (const a of agents) {
       const list = agentsById.get(a.agent_id) || [];
@@ -1615,7 +2007,46 @@ export class BridgeStore {
             assignee_status: peers.length > 0 ? peers[0].status : "offline",
           });
         }
+      } else if (t.status === "in_progress" && !workerTasks.has(t.id)) {
+        const holder = t.claimed_by || t.assigned_to;
+        const quiet = now - Date.parse(t.updated_at || t.created_at || 0);
+        const calls = (agentsById.get(holder) || []).map((a) => Date.parse(a.last_call_at || "")).filter(Number.isFinite);
+        const lastCall = calls.length > 0 ? now - Math.max(...calls) : Infinity;
+        if (quiet > STALLED_AFTER_MS && lastCall > STALLED_AFTER_MS) {
+          alerts.push({
+            kind: "stalled_task",
+            task_id: t.id,
+            text: `No sign of life for ${spanText(Math.min(quiet, lastCall))}: #${t.id} (${t.title}) is with ${holder}. Ask, or take it back with handover_task.`,
+          });
+        }
       }
+    }
+
+    // Somebody whose limit runs out in the middle of a task leaves half finished files behind
+    for (const [agentId, own] of Object.entries(limits)) {
+      const problem = this.usageProblem(own, guard);
+      if (!problem) continue;
+      const busyWith = tasks.filter((t) => t.status === "in_progress" && (t.claimed_by || t.assigned_to) === agentId);
+      if (busyWith.length === 0) continue;
+      alerts.push({
+        kind: "low_usage",
+        agent_id: agentId,
+        text: `${problem.text}, and it is working on ${busyWith.map((t) => `#${t.id}`).join(", ")}. ${problem.stop ? "Take it back now with handover_task." : "Let it finish, but give it nothing new."}`,
+      });
+    }
+
+    const waiting = tasks.filter((t) => t.status === "pending" && t.ready && t.assigned_to !== "any");
+    for (const [agentId, own] of Object.entries(limits)) {
+      const list = agentsById.get(agentId) || [];
+      const free = list.some((a) => a.presence === "listening") && !list.some((a) => a.presence === "working");
+      if (!free || own.stale || own.lowest.left_percent < 30) continue;
+      const others = waiting.filter((t) => t.assigned_to !== agentId);
+      if (others.length === 0 || waiting.some((t) => t.assigned_to === agentId)) continue;
+      alerts.push({
+        kind: "idle_agent",
+        agent_id: agentId,
+        text: `${agentId} is listening with nothing to do and has ${own.lowest.left_percent} % of its ${own.lowest.label} left, while ${others.map((t) => `#${t.id}`).join(", ")} is waiting for ${[...new Set(others.map((t) => t.assigned_to))].join(" and ")}.`,
+      });
     }
 
     return alerts;
@@ -1628,8 +2059,9 @@ export class BridgeStore {
       const agents = this.listAgents({ includeOffline: false });
       const tasks = this.listTasks({ allChannels: true, compact: false, limit: 40 });
       const locks = this.listFileLocks();
-      const alerts = this.computeAlerts(agents, tasks);
+      const workers = this.listWorkers({ limit: 10 });
       const usage = collectAllUsage(agents, { allowSyncCli, forceRefresh });
+      const alerts = this.computeAlerts(agents, tasks, { limits: this.allLimits(), workers });
       const recentMessages = this.db
         .prepare("SELECT * FROM messages ORDER BY id DESC LIMIT 40")
         .all()
@@ -1656,6 +2088,7 @@ export class BridgeStore {
         messages: recentMessages,
         locks,
         memory,
+        workers,
         alerts,
         usage,
       };
@@ -1703,7 +2136,17 @@ export class BridgeStore {
     });
     const locks = this.listFileLocks();
     const memoryKeys = this.listMemory({ channel });
-    const alerts = this.computeAlerts(agents, activeTasks);
+    const workers = this.listWorkers({ liveOnly: true });
+    const limits = this.allLimits();
+    const alerts = this.computeAlerts(agents, activeTasks, { limits, workers });
+
+    if (compact) {
+      return this._shortSnapshot({
+        agentId: normAgent, session, agents, unreadCount, activeTasks, locks, memoryKeys, workers, limits, alerts,
+        channel: allChannels ? "*" : normalizeChannel(channel),
+        usage: includeUsage ? collectAllUsage(agents, { allowSyncCli, forceRefresh }) : null,
+      });
+    }
 
     const snapshot = {
       you: normAgent,
@@ -1714,11 +2157,53 @@ export class BridgeStore {
       active_tasks: activeTasks,
       file_locks: locks,
       shared_memory_keys: memoryKeys,
+      workers,
+      limits,
       alerts,
     };
     if (includeUsage) {
       snapshot.usage = collectAllUsage(agents, { allowSyncCli, forceRefresh });
     }
     return snapshot;
+  }
+
+  /** The same picture in few words: this is asked for often, and every answer costs the reader. */
+  _shortSnapshot({ agentId, session, agents, unreadCount, activeTasks, locks, memoryKeys, workers, limits, alerts, channel, usage }) {
+    const { policy, updated_at, ...rest } = session;
+    const rules = Object.keys(policy || {});
+    return {
+      you: agentId,
+      bridge_session: { ...rest, ...(rules.length > 0 ? { policy_keys: rules } : {}) },
+      channel,
+      online_agents: agents.map((a) => ({
+        agent_id: a.agent_id,
+        session_id: a.session_id,
+        role: a.role,
+        presence: a.presence,
+        last_call: agoText(Date.parse(a.last_call_at || "")),
+        current_task_id: a.current_task_id,
+        progress_note: clip(a.progress_note, 160),
+        workspace: a.workspace !== session.workspace ? a.workspace : "",
+      })),
+      limits: Object.fromEntries(Object.entries(limits).map(([id, l]) => [id, l.text])),
+      unread_messages_for_you: unreadCount,
+      active_tasks: activeTasks.map((t) => ({
+        id: t.id,
+        title: t.title,
+        status: t.status,
+        created_by: t.created_by,
+        assigned_to: t.assigned_to,
+        claimed_by: t.claimed_by !== t.assigned_to ? t.claimed_by : null,
+        priority: t.priority,
+        ready: t.status === "pending" ? t.ready : null,
+        waiting_for: t.pending_dependencies.map((d) => d.id),
+        updated: agoText(Date.parse(t.updated_at)),
+      })),
+      workers: workers.map(({ id, agent_id, task_id, status, running_for, minutes }) => ({ id, agent_id, task_id, status, running_for, minutes })),
+      file_locks: locks.map((l) => ({ path: l.path, agent_id: l.agent_id, task_id: l.task_id, until: l.expires_at })),
+      shared_memory_keys: memoryKeys.map((m) => `${m.namespace}/${m.key} (${m.length} characters)`),
+      alerts,
+      ...(usage ? { usage } : {}),
+    };
   }
 }
