@@ -1,10 +1,8 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import {
   BridgeStore,
@@ -12,11 +10,10 @@ import {
   normalizeChannel,
 } from "./store.mjs";
 import { readLimits } from "./usage.mjs";
-import { ACCESS, findAgentProgram } from "./agent-cli.mjs";
+import { ACCESS } from "./agent-cli.mjs";
+import { runApart, startWorker } from "./launch.mjs";
+import { cronOf, wakePrompt, wakeTimes } from "./overtime.mjs";
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-// More than this at once slows the computer down more than it helps
-const MOST_WORKERS = 4;
 const LISTEN_HINT = {
   claude: "type '/bridge listen' in Claude Code",
   codex: "type '$bridge listen' in Codex",
@@ -28,29 +25,29 @@ const AGENT_ID = normalizeAgentId(process.env.BRIDGE_AGENT_ID || "agent", {
   fallback: "agent",
 });
 const SESSION_ID = `${AGENT_ID}-${process.pid}`;
-const DEFAULT_CHANNEL = normalizeChannel(process.env.BRIDGE_CHANNEL || "default");
+const OWN_CHANNEL = process.env.BRIDGE_CHANNEL ? normalizeChannel(process.env.BRIDGE_CHANNEL) : "";
 const INITIAL_WORKSPACE = process.env.BRIDGE_WORKSPACE || process.cwd();
 
 const store = new BridgeStore();
 
+/** Where things go: into the project of the running session, or of the folder when none is running. */
+function room(channel, workspace = "") {
+  if (channel) return normalizeChannel(channel);
+  if (OWN_CHANNEL) return OWN_CHANNEL;
+  const session = store.getBridgeSession();
+  return (!session.active && workspace && store.useProject(workspace)) || session.channel;
+}
+
 const INSTRUCTIONS = [
-  `You are connected to the global Agent Bridge MCP as '${AGENT_ID}' (session '${SESSION_ID}').`,
-  "",
-  "STRICT ON-DEMAND POLICY (MUST FOLLOW):",
-  "- Stay completely DORMANT during normal solo coding, debugging, or Q&A sessions.",
-  "- NEVER call any agent_bridge tool unless the user explicitly asks you to collaborate, bridge, delegate, orchestrate, or talk with Claude/Gemini/Codex (or invokes /bridge or $bridge).",
-  "- Do NOT proactively check messages, register presence, or mention the bridge during unrelated tasks.",
-  "",
-  "When the user DOES invoke multi-agent collaboration:",
-  "1. Call `bridge_session(action='start', goal=..., workspace=...)` if a session is not already active — this automatically opens the live Agent Bridge dashboard tab in the user's IDE editor next to their files.",
-  "2. Call `register_agent` with your actual project workspace path and role ('orchestrator', 'architect', 'implementer', 'reviewer').",
-  "3. Use `send_message` / `read_messages` to talk to peers ('claude', 'gemini', 'codex', or 'all').",
-  "4. Use `delegate_task` with clear acceptance criteria, workspace path, files, and optional `depends_on` / `parent_task_id` for multi-step pipelines. Look at `limits` in `bridge_status` first and give nobody more than fits into what is left. Answers carry `warnings`: act on them.",
-  "5. When working on a task, call `claim_task` first, acquire `file_lock` before editing shared files, and release locks + call `update_task` with results when done.",
-  "6. For real-time live handoffs (either listening for tasks as a worker, or waiting for delegated subtasks to finish as an orchestrator), call `wait_for_work`.",
-  "7. Pass unfinished work on with `handover_task` as soon as somebody runs low, not when nothing is left: it keeps notes and files, frees locks and stops the old holder.",
-  "8. If a peer isn't listening and the user wants it to work anyway, `worker(action='start', task_id=...)` runs the task with that agent's command line program and reports back.",
-  "9. Use `shared_memory` for shared plans, specs, and contracts. When the user asks to stop collaborating, call `bridge_session(action='stop')`.",
+  `Agent Bridge: you are '${AGENT_ID}'. It connects Claude Code ('claude'), Codex ('codex') and Gemini ('gemini').`,
+  "ON DEMAND ONLY: never call these tools or mention the bridge unless the user asks you to work with the other agents, or invokes /bridge or $bridge.",
+  "When they do:",
+  "1. bridge_session(action='start', goal, workspace), then register_agent with your role. Every project has its own tasks, messages and shared memory.",
+  "2. Look at 'limits' in bridge_status before you give work away, and act on 'warnings' and 'alerts' in answers.",
+  "3. delegate_task with files and a clear end; worker(action='start') runs a task in the background when that agent isn't listening. The user sees these live, unlike helpers inside your own program.",
+  "4. wait_for_work wakes you for messages, tasks and results. Check results before you approve them.",
+  "5. As a worker: claim_task, file_lock before editing shared files, update_task with the result. Running low: handover_task in time.",
+  "6. When the user wants to stop: bridge_session(action='stop').",
 ].join("\n");
 
 // Lists that stay in an answer when they are empty, because callers look at them
@@ -58,6 +55,8 @@ const KEPT_LISTS = new Set([
   "online_agents", "active_tasks", "alerts", "messages", "tasks", "entries", "locks", "workers",
   "unread_messages", "ready_tasks", "watched_tasks",
 ]);
+// Entries of the shared memory are read in parts of this many characters
+const LONG_ENTRY = 8000;
 const SAYS_NOTHING = { channel: "default", priority: "normal" };
 
 /** Every answer costs the agent that reads it, so leave out what says nothing. */
@@ -125,7 +124,7 @@ function touch(statusOverride) {
   }
   store.touchSession(SESSION_ID, AGENT_ID, {
     workspace: INITIAL_WORKSPACE,
-    channel: DEFAULT_CHANNEL,
+    channel: OWN_CHANNEL || "default",
     pid: process.pid,
     call: true,
   });
@@ -149,12 +148,27 @@ function sleep(ms, signal) {
 const server = new McpServer(
   {
     name: "agent-bridge",
-    version: "1.2.0",
+    version: "1.3.0",
   },
   {
     instructions: INSTRUCTIONS,
   }
 );
+
+// Every tool: note what it costs and how it fails, for the report that '/bridge improve' starts from
+const register = server.registerTool.bind(server);
+server.registerTool = (name, spec, handler) =>
+  register(name, spec, async (...given) => {
+    const answer = await handler(...given);
+    try {
+      const text = answer.content?.[0]?.text || "";
+      const error = text.startsWith('{"ok":false') ? JSON.parse(text).error || "refused" : "";
+      store.countCall({ agentId: AGENT_ID, tool: name, characters: text.length, error });
+    } catch {
+      // counting must never break an answer
+    }
+    return answer;
+  });
 
 // -------------------- Tools --------------------
 
@@ -163,31 +177,28 @@ server.registerTool(
   {
     title: "Start / Stop On-Demand Bridge Session",
     description:
-      "Explicitly start, stop, or inspect an on-demand multi-agent collaboration session. Starting a session automatically pops open the live Agent Bridge dashboard tab in the user's IDE editor. ONLY call this when the user explicitly requests multi-agent collaboration.",
+      "Start, stop or look at a session of several agents. Only when the user asks for it. Starting opens the live dashboard in the editor. A folder of another project gets a session of its own; the same project goes on with its shared memory and open tasks.",
     inputSchema: {
       action: z
         .enum(["start", "stop", "status"])
-        .describe("'start' activates collaboration and opens the live IDE tab; 'stop' ends the session; 'status' checks if active."),
+        .describe("What to do."),
       goal: z
         .string()
         .optional()
-        .describe("Short title/goal of the collaboration session (shown in the IDE dashboard header)."),
+        .describe("Short title, shown in the dashboard."),
       workspace: z
         .string()
         .optional()
         .describe("Absolute path to the project directory being worked on."),
-      channel: z
-        .string()
-        .optional()
-        .describe("Coordination channel (default 'default')."),
+      channel: z.string().optional(),
       clear_previous: z
         .boolean()
         .optional()
-        .describe("When starting, optionally clear old messages/tasks/memory in this channel first (default false)."),
+        .describe("Forget everything about this project first: tasks, messages and shared memory (default false)."),
       policy: z
         .record(z.any())
         .optional()
-        .describe("Optional session-wide guardrails/policy object (e.g. git_commit_owner, forbid_coauthored_by, forbidden_terms, work_split) automatically attached when workers claim tasks. `usage_guard: { warn_below, stop_below }` sets at which percentage of a limit agents are warned (15) or get no new task (5)."),
+        .describe("Rules for everybody, shown with every claimed task, e.g. { git_commit_owner, forbidden_terms, usage_guard: { warn_below: 15, stop_below: 5 } } (percent left of a limit)."),
       take_over: z
         .boolean()
         .optional()
@@ -200,21 +211,30 @@ server.registerTool(
   },
   async ({ action, goal, workspace, channel, clear_previous, policy, take_over, release_locks }) => {
     touch();
-    const ch = channel || DEFAULT_CHANNEL;
     if (action === "start") {
       const session = store.startBridgeSession({
         agentId: AGENT_ID,
         goal: goal || "",
         workspace: workspace || "",
-        channel: ch,
+        channel: channel || OWN_CHANNEL,
         policy: policy ?? null,
         clearPrevious: Boolean(clear_previous),
         takeOver: Boolean(take_over),
+        sessionId: SESSION_ID,
       });
+      if (session.refused) {
+        return jsonText({ ok: false, error: `Others are at work on '${session.project?.name || session.workspace}' (${session.goal}). Ask the user; take_over=true ends that session and starts this one.` });
+      }
+      // Being here counts as taking part
+      touch();
+      const { overtime, ...shown } = session;
+      const entries = store.listMemory({ channel: session.channel });
       return jsonText({
         ok: true,
         action: "start",
-        session,
+        session: { ...shown, project: session.project?.name },
+        project_brief: store.projectBrief(session.channel),
+        shared_memory_keys: entries.map((m) => `${m.namespace}/${m.key} (${m.length} characters)`),
         ...(session.joined
           ? { hint: `You joined the session of '${session.started_by}'. Its goal, workspace and policy stay as they are; pass take_over=true only if the user wants you to lead.` }
           : {}),
@@ -236,12 +256,9 @@ server.registerTool(
   {
     title: "Bridge Status",
     description:
-      "Get a live overview of the global multi-agent bridge: online peers (claude, gemini, codex) and whether they are listening, what is left of everybody's usage limits, your unread message count, active tasks, background workers, file locks, shared memory keys, and alerts about what needs you.",
+      "Who is there and listening, what is left of everybody's limits, open tasks, background workers, locks, keys of the shared memory, and alerts about what needs you.",
     inputSchema: {
-      channel: z
-        .string()
-        .optional()
-        .describe("Channel/room name (defaults to 'default')."),
+      channel: z.string().optional(),
       all_channels: z
         .boolean()
         .optional()
@@ -258,7 +275,7 @@ server.registerTool(
   },
   async ({ channel, all_channels, compact, include_usage }) => {
     touch();
-    const ch = channel || DEFAULT_CHANNEL;
+    const ch = room(channel);
     const snapshot = store.getSnapshot({
       agentId: AGENT_ID,
       channel: ch,
@@ -279,7 +296,7 @@ server.registerTool(
   {
     title: "Register Agent Presence",
     description:
-      "Announce or update your role, workspace folder, capabilities, channel, and current availability status so peer agents know what you are working on.",
+      "Tell the others your role, folder and state.",
     inputSchema: {
       role: z
         .string()
@@ -297,10 +314,7 @@ server.registerTool(
         .enum(["online", "idle", "busy", "listening"])
         .optional()
         .describe("Current availability status."),
-      channel: z
-        .string()
-        .optional()
-        .describe("Default coordination channel/room name."),
+      channel: z.string().optional(),
       display_name: z
         .string()
         .optional()
@@ -312,7 +326,7 @@ server.registerTool(
       usage: z
         .record(z.any())
         .optional()
-        .describe("Optional self-reported usage/context telemetry (e.g. { model, context_used, context_limit, quota_used_percent, quota_label, quota_resets_at, plan })."),
+        .describe("Your own numbers, if you know them: { model, context_used, context_limit }."),
     },
   },
   async ({ role, workspace, capabilities, status, channel, display_name, progress_note, usage }) => {
@@ -348,7 +362,7 @@ server.registerTool(
   {
     title: "Send Message to Peer Agent",
     description:
-      "Send a direct message to 'claude', 'gemini', or 'codex', or broadcast to 'all'. Use this to discuss designs, ask questions, hand off context, or coordinate turns.",
+      "Send a message to 'claude', 'gemini', 'codex' or 'all'.",
     inputSchema: {
       to: z
         .string()
@@ -375,10 +389,7 @@ server.registerTool(
         .enum(["low", "normal", "high", "urgent"])
         .optional()
         .describe("Message priority (default 'normal')."),
-      channel: z
-        .string()
-        .optional()
-        .describe("Coordination channel (default 'default')."),
+      channel: z.string().optional(),
       metadata: z
         .record(z.any())
         .optional()
@@ -396,7 +407,7 @@ server.registerTool(
       replyTo: reply_to,
       taskId: task_id,
       priority: priority || "normal",
-      channel: channel || DEFAULT_CHANNEL,
+      channel: room(channel),
       metadata: metadata || {},
     });
     store.writeLiveState();
@@ -449,7 +460,7 @@ server.registerTool(
         .optional()
         .describe("Return whole message texts. Default true for unread messages, false (first 400 characters) when looking back with unread_only=false."),
       limit: z.number().int().min(1).max(200).optional().describe("Max messages to return (default 30)."),
-      channel: z.string().optional().describe("Coordination channel (default 'default')."),
+      channel: z.string().optional(),
       all_channels: z.boolean().optional().describe("Read across all channels."),
     },
   },
@@ -470,7 +481,7 @@ server.registerTool(
     touch();
     const messages = store.readMessages({
       agentId: AGENT_ID,
-      channel: channel || DEFAULT_CHANNEL,
+      channel: room(channel),
       allChannels: Boolean(all_channels),
       unreadOnly: unread_only ?? true,
       from: from || null,
@@ -500,7 +511,7 @@ server.registerTool(
   {
     title: "Delegate Task to Peer Agent",
     description:
-      "Create and assign a structured task to 'claude', 'gemini', 'codex', or 'any'. Supports subtasks (`parent_task_id`) and task dependencies (`depends_on`) for multi-agent orchestration pipelines.",
+      "Give a task to 'claude', 'gemini', 'codex' or 'any', with subtasks (parent_task_id) and an order (depends_on).",
     inputSchema: {
       to: z
         .string()
@@ -532,8 +543,8 @@ server.registerTool(
         .array(z.number().int().positive())
         .optional()
         .describe("Optional task IDs that must complete before this task becomes ready."),
-      channel: z.string().optional().describe("Coordination channel (default 'default')."),
-      metadata: z.record(z.any()).optional().describe("Optional JSON metadata."),
+      channel: z.string().optional(),
+      metadata: z.record(z.any()).optional().describe("Free notes. { run: { access, minutes, model } } says how overtime may run it in the background."),
     },
   },
   async ({
@@ -559,7 +570,7 @@ server.registerTool(
       priority: priority || "normal",
       parentTaskId: parent_task_id ?? null,
       dependsOn: depends_on || [],
-      channel: channel || DEFAULT_CHANNEL,
+      channel: room(channel, workspace),
       metadata: metadata || {},
     });
     store.writeLiveState();
@@ -607,7 +618,7 @@ server.registerTool(
   {
     title: "List Tasks",
     description:
-      "List delegated tasks with filtering by assignee, creator, status, parent task, or readiness (all dependencies satisfied).",
+      "List tasks, filtered.",
     inputSchema: {
       assignee: z
         .string()
@@ -628,7 +639,7 @@ server.registerTool(
         .optional()
         .describe("Return compact summaries without full instructions text (default true). Use get_task(task_id) for full instructions."),
       limit: z.number().int().min(1).max(200).optional().describe("Max tasks to return (default 50)."),
-      channel: z.string().optional().describe("Coordination channel (default 'default')."),
+      channel: z.string().optional(),
       all_channels: z.boolean().optional().describe("List tasks across all channels."),
     },
   },
@@ -646,7 +657,7 @@ server.registerTool(
     touch();
     const tasks = store.listTasks({
       agentId: AGENT_ID,
-      channel: channel || DEFAULT_CHANNEL,
+      channel: room(channel),
       allChannels: Boolean(all_channels),
       assignee: assignee || "all",
       createdBy: created_by || null,
@@ -733,7 +744,7 @@ server.registerTool(
   {
     title: "Hand Over / Take Back Unfinished Work",
     description:
-      "Pass an unfinished task on, give one back, or take work back from another agent, without losing what was done. Frees the locks and the holder, stops a background worker on it, keeps your notes and the touched files for whoever claims it next (claim_task shows them), and tells the old holder to stop. Use from_agent to take back everything an agent has, for example when its usage limit runs out.",
+      "Pass an unfinished task on, give it back, or take it back, without losing what was done: frees locks and the holder, stops its background worker, keeps notes and files for the next one. from_agent takes back everything an agent has, for example when its limit runs out.",
     inputSchema: {
       task_id: z.number().int().positive().optional().describe("The task to pass on."),
       from_agent: z
@@ -749,7 +760,7 @@ server.registerTool(
         .optional()
         .describe("What is done, what is open, what is half finished, how to go on."),
       files: z.array(z.string()).optional().describe("Files you changed or left half finished. Locked files are added by themselves."),
-      channel: z.string().optional().describe("Coordination channel (default 'default')."),
+      channel: z.string().optional(),
     },
   },
   async ({ task_id, from_agent, to, notes, files, channel }) => {
@@ -761,7 +772,7 @@ server.registerTool(
       to: to || null,
       notes: notes || "",
       files: files || [],
-      channel: channel || DEFAULT_CHANNEL,
+      channel: room(channel),
     });
     if (res.ok && store.getBridgeSession().active) store.writeLiveState();
     return jsonText(res);
@@ -769,60 +780,6 @@ server.registerTool(
 );
 
 /** Starts a background worker for a task, or says why not. */
-function startWorker({ taskId, agent, access, minutes, model, force }) {
-  if (process.env.BRIDGE_WORKER) return { ok: false, error: "A background worker can't start more workers." };
-  const session = store.getBridgeSession();
-  if (!session.active) return { ok: false, error: "Start a session first: bridge_session(action='start')." };
-  const task = store.getTask(taskId, { includeEvents: false, includeMessages: false, includeSubtasks: false });
-  if (!task) return { ok: false, error: `Task #${taskId} not found.` };
-  const who = normalizeAgentId(agent || (task.assigned_to === "any" ? "" : task.assigned_to), { fallback: "" });
-  if (!who) return { ok: false, error: `Task #${taskId} is for 'any', so say who should do it (agent).` };
-  const program = findAgentProgram(who);
-  if (!program) return { ok: false, error: `The command line program of '${who}' wasn't found on this computer.` };
-  if (model && !/^[\w][\w .:/()[\]-]{0,80}$/.test(model)) return { ok: false, error: `'${model}' isn't a model name.` };
-
-  const workspace = path.resolve(task.workspace || session.workspace || "");
-  if (!(task.workspace || session.workspace) || !fs.existsSync(workspace) || !fs.statSync(workspace).isDirectory()) {
-    return { ok: false, error: "The task needs a workspace: the full path of an existing folder." };
-  }
-  const broad = [path.parse(workspace).root, os.homedir()].some((p) => path.relative(p, workspace) === "");
-  if (access !== "read" && broad) return { ok: false, error: `${workspace} is too much to hand over. Name the folder of the project.` };
-
-  const live = store.listWorkers({ liveOnly: true });
-  if (live.length >= MOST_WORKERS) return { ok: false, error: `${live.length} workers are running already. Wait for one, or stop one.` };
-  const same = live.find((w) => w.access !== "read" && access !== "read" && path.relative(w.workspace, workspace) === "");
-  if (same && !force) {
-    return { ok: false, error: `Worker #${same.id} is changing files in the same folder. Give each worker a copy of its own ('git worktree add <folder>'), wait, or pass force=true.` };
-  }
-
-  const claim = store.claimTask({ taskId, agentId: who, force: false, limits: force ? null : readLimits(who) });
-  if (!claim.ok) return claim;
-  const folder = path.join(path.dirname(store.dbPath), "workers");
-  fs.mkdirSync(folder, { recursive: true });
-  const worker = store.createWorker({
-    agentId: who, taskId, createdBy: AGENT_ID, channel: task.channel, workspace, model, access, minutes,
-  });
-  const logPath = path.join(folder, `${worker.id}.log`);
-  fs.writeFileSync(logPath, "");
-  const child = spawn(process.execPath, ["--no-warnings", path.join(HERE, "worker.mjs"), String(worker.id)], {
-    cwd: HERE,
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true,
-    env: { ...process.env, BRIDGE_DB_PATH: store.dbPath },
-  });
-  child.on("error", () => {});
-  store.updateWorker(worker.id, { log_path: logPath, pid: child.pid ?? null });
-  child.unref();
-  const problem = store.usageProblem(readLimits(who));
-  return {
-    ok: true,
-    worker: { id: worker.id, agent_id: who, task_id: taskId, access, minutes, model, log_path: logPath },
-    warnings: problem ? [`${problem.text}. It may break off before it is done.`] : [],
-    hint: `The report comes into task #${taskId} (status 'review') and as a message: wait_for_work(watch_task_ids=[${taskId}]) wakes you.`,
-  };
-}
-
 function lastPart(file, max = 3000) {
   try {
     const text = fs.readFileSync(file, "utf8").trim();
@@ -837,7 +794,7 @@ server.registerTool(
   {
     title: "Background Worker",
     description:
-      "Let another agent do a delegated task by itself, with its command line program, when it isn't listening. 'start' claims the task for that agent and runs it in the task's workspace with a time limit; when it is done the report is in the task (status 'review'; 'blocked' if it broke off) and wait_for_work wakes you. 'list' shows the workers, 'log' the last lines of one, 'stop' ends one or all. ONLY use this when the user wants the other agents to work without their panels. It never skips permission questions: what the access level doesn't allow is refused.",
+      "Run a delegated task in the background with the agent's command line program (also 'claude' with a smaller model, instead of helpers of your own). The dashboard shows each step live. The report comes into the task (status 'review', or 'blocked' if it broke off) and wait_for_work wakes you. 'log' shows the last steps, 'stop' ends one or all. Only when the user wants the others to work without their panels. What the access level doesn't allow is refused.",
     inputSchema: {
       action: z.enum(["start", "list", "log", "stop"]).describe("What to do."),
       task_id: z.number().int().positive().optional().describe("The pending task to run (required for start)."),
@@ -858,7 +815,8 @@ server.registerTool(
     if (action === "log") {
       const worker = worker_id && store.getWorker(worker_id);
       if (!worker) return jsonText({ ok: false, error: "Which worker? Pass worker_id." });
-      return jsonText({ ok: true, worker, log: lastPart(worker.log_path), output: lastPart(worker.log_path.replace(/\.log$/, ".out")) });
+      const { count, steps } = store.workerActivity(worker_id);
+      return jsonText({ ok: true, worker, steps_so_far: count, last_steps: steps.map((s) => s.text), log: lastPart(worker.log_path, 1500) });
     }
     if (action === "stop") {
       const res = store.stopWorkers({ id: worker_id ?? null });
@@ -866,7 +824,8 @@ server.registerTool(
       return jsonText(res);
     }
     if (!task_id) return jsonText({ ok: false, error: "Which task? Create one with delegate_task and pass its task_id." });
-    const res = startWorker({ taskId: task_id, agent, access: access || "read", minutes: minutes || 20, model: model || "", force: Boolean(force) });
+    if (process.env.BRIDGE_WORKER && !process.env.BRIDGE_LEAD) return jsonText({ ok: false, error: "A background worker can't start more workers." });
+    const res = startWorker(store, { taskId: task_id, createdBy: AGENT_ID, agent, access: access || "read", minutes: minutes || 20, model: model || "", force: Boolean(force) });
     if (res.ok) store.writeLiveState();
     return jsonText(res);
   }
@@ -877,7 +836,7 @@ server.registerTool(
   {
     title: "Update / Complete / Handoff Task",
     description:
-      "Report progress, mark a task completed/failed/blocked/review with structured result & artifacts, or reassign it to another peer agent for the next stage. Automatically notifies the task creator or next assignee.",
+      "Report progress or the end of a task with its result and files, or pass it to the next agent. The one who gave it is told.",
     inputSchema: {
       task_id: z.number().int().positive().describe("Task ID to update."),
       status: z
@@ -939,7 +898,7 @@ server.registerTool(
   {
     title: "Wait for Messages or Delegated Tasks",
     description:
-      "Long-poll for real-time coordination. Wakes up immediately (~200ms) when: (1) an unread message arrives for you, (2) a ready pending task is assigned to you (or 'any' if include_open_tasks=true), or (3) any/all tasks in `watch_task_ids` reach completed/review/blocked/failed/cancelled. Defaults to a safe 45s timeout and returns cleanly if nothing arrives yet.",
+      "Wait for work. Wakes at once for a message to you, a ready task for you, or when the tasks in watch_task_ids end; otherwise it returns after timeout_seconds, and you call it again.",
     inputSchema: {
       timeout_seconds: z
         .number()
@@ -963,7 +922,7 @@ server.registerTool(
         .boolean()
         .optional()
         .describe("Mark returned messages as read (default true)."),
-      channel: z.string().optional().describe("Coordination channel (default 'default')."),
+      channel: z.string().optional(),
       all_channels: z.boolean().optional().describe("Watch across all channels."),
     },
   },
@@ -979,7 +938,7 @@ server.registerTool(
     },
     extra
   ) => {
-    const ch = channel || DEFAULT_CHANNEL;
+    const ch = room(channel);
     const allCh = Boolean(all_channels);
     const timeoutSec = Math.max(1, Math.min(120, Number(timeout_seconds) || 45));
     const watchIds = Array.isArray(watch_task_ids) ? watch_task_ids : [];
@@ -1148,45 +1107,117 @@ function alertsAbout(taskIds) {
 server.registerTool(
   "shared_memory",
   {
-    title: "Shared Blackboard Memory",
+    title: "Shared Memory",
     description:
-      "Read, write, list, or delete shared context entries visible to Claude Code, Gemini, and Codex (plans, architecture specs, API schemas, verification results, handoff state).",
+      "What all agents of this project know together; it stays between sessions. 'list' shows keys, sizes and versions, 'search' finds text, 'get' reads one entry, 'set' writes, 'append' adds a line (for logs and findings), 'delete' removes. Keep entries short and put long texts into files. Write what a newcomer must know into namespace 'project', key 'brief': every session starts with it.",
     inputSchema: {
-      action: z.enum(["get", "set", "list", "delete"]).describe("Operation to perform."),
-      key: z.string().optional().describe("Key name (required for get/set/delete)."),
-      value: z.string().optional().describe("Value string or JSON text (required for set)."),
-      namespace: z
-        .string()
-        .optional()
-        .describe("Logical grouping, e.g. 'plan', 'contracts', 'notes' (default 'general')."),
-      channel: z.string().optional().describe("Coordination channel (default 'default')."),
+      action: z.enum(["get", "set", "append", "list", "search", "delete"]),
+      key: z.string().optional().describe("For get, set, append and delete."),
+      value: z.string().optional().describe("The text to write, or to search for."),
+      namespace: z.string().optional().describe("Group, e.g. 'project', 'plan', 'findings' (default 'general')."),
+      known_version: z.number().int().min(0).optional().describe("get: don't send the text again if this version is still current. set: only write if nobody changed it since (0: only if it is new)."),
+      from: z.number().int().min(0).optional().describe("get: start at this character of a long entry."),
+      channel: z.string().optional(),
     },
   },
-  async ({ action, key, value, namespace, channel }) => {
+  async ({ action, key, value, namespace, known_version, from, channel }) => {
     touch();
-    const ch = channel || DEFAULT_CHANNEL;
+    const ch = room(channel);
     const ns = namespace || "general";
+    const changed = () => store.getBridgeSession().active && store.writeLiveState();
 
-    if (action === "set") {
-      if (!key) return jsonText({ ok: false, error: "Parameter 'key' is required for action='set'." });
-      if (value === undefined) return jsonText({ ok: false, error: "Parameter 'value' is required for action='set'." });
-      const entry = store.setMemory({ channel: ch, namespace: ns, key, value, agentId: AGENT_ID });
-      if (store.getBridgeSession().active) store.writeLiveState();
-      return jsonText({ ok: true, entry: { namespace: entry.namespace, key: entry.key, characters: entry.value.length } });
+    if (action === "list") {
+      const entries = store.listMemory({ channel: ch, namespace: namespace || null });
+      return jsonText({
+        ok: true,
+        count: entries.length,
+        entries: entries.map((m) => ({ namespace: m.namespace, key: m.key, characters: m.length, version: m.version, by: m.updated_by, starts: m.preview })),
+      });
     }
-    if (action === "get") {
-      if (!key) return jsonText({ ok: false, error: "Parameter 'key' is required for action='get'." });
-      const entry = store.getMemory({ channel: ch, namespace: ns, key });
-      return jsonText({ ok: Boolean(entry), entry });
+    if (action === "search") {
+      if (!value) return jsonText({ ok: false, error: "Parameter 'value' is required for action='search'." });
+      return jsonText({ ok: true, entries: store.searchMemory({ channel: ch, query: value }) });
+    }
+    if (!key) return jsonText({ ok: false, error: `Parameter 'key' is required for action='${action}'.` });
+    if (action === "set" || action === "append") {
+      if (value === undefined) return jsonText({ ok: false, error: `Parameter 'value' is required for action='${action}'.` });
+      const entry = store.setMemory({
+        channel: ch, namespace: ns, key, value, agentId: AGENT_ID, append: action === "append",
+        ifVersion: action === "set" ? known_version ?? null : null,
+      });
+      if (entry.conflict) {
+        return jsonText({ ok: false, error: `${entry.updated_by || "Somebody"} changed it meanwhile (now version ${entry.version}). Read it again, then write.`, version: entry.version });
+      }
+      changed();
+      const characters = entry.value.length;
+      return jsonText({
+        ok: true,
+        entry: { namespace: entry.namespace, key: entry.key, characters, version: entry.version },
+        ...(characters > LONG_ENTRY ? { hint: "That is long for everybody who reads it. Put it into a file in the workspace, and only its path and three sentences here." } : {}),
+      });
     }
     if (action === "delete") {
-      if (!key) return jsonText({ ok: false, error: "Parameter 'key' is required for action='delete'." });
       const del = store.deleteMemory({ channel: ch, namespace: ns, key });
-      if (store.getBridgeSession().active) store.writeLiveState();
+      changed();
       return jsonText({ ok: true, ...del });
     }
-    const entries = store.listMemory({ channel: ch, namespace: namespace || null });
-    return jsonText({ ok: true, count: entries.length, entries });
+    const entry = store.getMemory({ channel: ch, namespace: ns, key });
+    if (!entry) return jsonText({ ok: false, error: `Nothing is stored as '${ns}/${key}'.` });
+    if (known_version === entry.version) return jsonText({ ok: true, unchanged: true, version: entry.version });
+    const part = entry.value.slice(from || 0, (from || 0) + LONG_ENTRY);
+    const more = entry.value.length - (from || 0) - part.length;
+    return jsonText({ ok: true, entry: { ...entry, channel: undefined, value: part }, ...(more > 0 ? { more_characters: more, next_from: (from || 0) + part.length } : {}) });
+  }
+);
+
+server.registerTool(
+  "overtime",
+  {
+    title: "Overtime",
+    description:
+      "Go on by yourself across usage limits, ONLY when the user asks for overtime. 'start' keeps watch until the time is over: waiting tasks go to agents whose limit is back, and you are started again in the background if you don't wake up. It answers with wake-up times: schedule a prompt for each of them with your own scheduler, if you have one. 'status' tells what happened and the next times, 'stop' ends it.",
+    inputSchema: {
+      action: z.enum(["start", "status", "stop"]),
+      hours: z.number().min(0.5).max(48).optional().describe("How long it may go on (default 12)."),
+      access: z.enum(ACCESS).optional().describe("The most that background agents may do (default 'edit'); see worker."),
+      plan: z.string().optional().describe("What is left to do, in order, and when it is done. Kept as shared memory 'overtime/plan'."),
+      start_lead: z.boolean().optional().describe("Whether the bridge may start you in the background if you don't wake up (default true)."),
+    },
+  },
+  async ({ action, hours, access, plan, start_lead }) => {
+    touch();
+    const session = store.getBridgeSession();
+    if (action === "start") {
+      if (process.env.BRIDGE_WORKER) return jsonText({ ok: false, error: "Only the agent in its own window can start overtime." });
+      if (!session.active) return jsonText({ ok: false, error: "Start a session first: bridge_session(action='start', workspace=...)." });
+      if (plan) store.setMemory({ channel: session.channel, namespace: "overtime", key: "plan", value: plan, agentId: AGENT_ID });
+      if (!store.getMemory({ channel: session.channel, namespace: "overtime", key: "plan" })) return jsonText({ ok: false, error: "It needs a plan: what is left, in order, and when it is done." });
+      const id = `${AGENT_ID}-${Date.now()}`;
+      store.setOvertime({
+        active: true, id, lead: AGENT_ID, access: access || "edit", start_lead: start_lead ?? true, runs: 0,
+        until: new Date(Date.now() + (hours || 12) * 3_600_000).toISOString(),
+        next_wake: wakeTimes(readLimits(AGENT_ID))[0].at,
+        log: [{ at: new Date().toISOString(), text: "Overtime began." }],
+      });
+      if (!process.env.BRIDGE_NO_WATCH) runApart("overtime.mjs", [id], { BRIDGE_DB_PATH: store.dbPath });
+    }
+    if (action === "stop") {
+      store.setOvertime({ ...session.overtime, active: false });
+      store.writeLiveState();
+      return jsonText({ ok: true, active: false, log: session.overtime?.log?.map((l) => l.text) });
+    }
+    store.writeLiveState();
+    const now = store.getBridgeSession().overtime;
+    if (!now?.active) return jsonText({ ok: true, active: false });
+    const wake_ups = wakeTimes(readLimits(now.lead)).filter((w) => w.at < now.until).map((w) => ({ ...w, cron: cronOf(w.at) }));
+    return jsonText({
+      ok: true, active: true, until: now.until, access: now.access,
+      limits: Object.fromEntries(Object.entries(store.allLimits()).map(([k, l]) => [k, l.text])),
+      wake_ups,
+      wake_prompt: wakePrompt(session.project?.name),
+      log: now.log.map((l) => l.text),
+      hint: "Schedule wake_prompt once for each time (Claude Code: CronCreate with recurring=false), and delete older wake-ups of yours. Without a scheduler the bridge starts you by itself. The PC must stay on and awake.",
+    });
   }
 );
 
@@ -1195,7 +1226,7 @@ server.registerTool(
   {
     title: "Cooperative File Lock",
     description:
-      "Acquire, release, or list advisory file locks so Claude Code, Gemini, and Codex don't edit the same file simultaneously. Locks auto-expire after ttl_seconds (default 900s).",
+      "Lock files while you edit them, so that two agents don't change the same one. Locks end by themselves (default 900 s).",
     inputSchema: {
       action: z
         .enum(["acquire", "release", "list", "release_all"])
@@ -1260,12 +1291,12 @@ server.registerTool(
   {
     title: "Bridge Cleanup",
     description:
-      "Maintenance utility to mark all messages read, remove finished tasks, or reset a channel when starting fresh on a new project.",
+      "Mark all messages read, remove finished tasks, or empty a project (clear_channel).",
     inputSchema: {
       action: z
         .enum(["mark_all_read", "archive_completed", "clear_channel"])
         .describe("Cleanup operation."),
-      channel: z.string().optional().describe("Channel to clean (default 'default')."),
+      channel: z.string().optional(),
     },
   },
   async ({ action, channel }) => {
@@ -1273,7 +1304,7 @@ server.registerTool(
     const res = store.cleanup({
       action,
       agentId: AGENT_ID,
-      channel: channel || DEFAULT_CHANNEL,
+      channel: room(channel),
     });
     if (store.getBridgeSession().active) store.writeLiveState();
     return jsonText(res);
@@ -1292,7 +1323,7 @@ server.registerResource(
   },
   async (uri) => {
     touch();
-    const snapshot = store.getSnapshot({ agentId: AGENT_ID, channel: DEFAULT_CHANNEL, allChannels: true });
+    const snapshot = store.getSnapshot({ agentId: AGENT_ID, channel: room(), allChannels: true });
     return {
       contents: [
         {
@@ -1335,7 +1366,7 @@ store.upsertSession({
   agentId: AGENT_ID,
   displayName: AGENT_ID,
   workspace: path.resolve(INITIAL_WORKSPACE),
-  channel: DEFAULT_CHANNEL,
+  channel: OWN_CHANNEL || "default",
   status: "online",
   pid: process.pid,
 });
@@ -1380,6 +1411,24 @@ process.stdout.on("error", (err) => {
     process.exit(0);
   }
 });
+
+/** The list of tools is read by every agent in every session, so it goes without what says nothing. */
+function shortSchema(value) {
+  if (Array.isArray(value)) return value.map(shortSchema);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([k, v]) => k !== "$schema" && !(k === "additionalProperties" && v === false) && !(k === "exclusiveMinimum" && v === 0) && v !== Number.MAX_SAFE_INTEGER)
+      .map(([k, v]) => [k, shortSchema(v)])
+  );
+}
+const wholeList = server.server._requestHandlers?.get("tools/list");
+if (wholeList) {
+  server.server.setRequestHandler(ListToolsRequestSchema, async (request, extra) => {
+    const { tools, ...rest } = await wholeList(request, extra);
+    return { ...rest, tools: tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema: shortSchema(inputSchema) })) };
+  });
+}
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
