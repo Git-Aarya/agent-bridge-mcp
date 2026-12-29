@@ -11,7 +11,7 @@
 
 [Get started](#get-started) · [Commands](#commands) · [Background agents](#background-agents) · [Overtime](#overtime) · [Reference](#reference)
 
-<img src="./docs/dashboard.png" width="900" alt="The Agent Bridge dashboard in an editor tab, hours into a session. Claude, Codex and Gemini each have a column with their limits and what they are working on. Below, four background agents show their steps as they happen; one finishes and the next one starts. Then come the tasks, messages, file locks and shared memory.">
+<img src="./docs/live-session.png" width="900" alt="The Agent Bridge dashboard in an editor tab, hours into a session. Claude, Codex and Gemini each have a column with their limits and what they are working on. Below, four background agents show their steps as they happen; one finishes and the next one starts. Then come the tasks, messages, file locks and shared memory.">
 
 <sub>Almost seven hours into a session: Claude leads, Codex builds, Gemini tests, and four more agents work in the background. The project is an example.</sub>
 
