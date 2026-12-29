@@ -268,6 +268,36 @@ try {
   assert.match(show(usageState([tool("codex", { ...cliReading, quotas_updated_at: null, quotas_source: "agent_reported" })], 9)), /Limits read at an unknown time · reported by agent</);
   assert.match(show(usageState([tool("claude", { window_5h_tokens: 12_000 })], 10)), /these are token counts from recent local logs:.*5h: 12\.0k tok/);
 
+  // Workers, handovers, presence and hints; nothing that an agent wrote may become markup
+  const evil = '<img src=x onerror=alert(1)>"';
+  show({
+    session: { active: true },
+    agents: [{ agent_id: "codex", status: "online", presence: "open", last_call_at: isoIn(-3.5 * 3_600_000) }],
+    workers: [
+      { id: 4, agent_id: "codex", task_id: 9, status: "running", access: "edit", minutes: 20, started_at: isoIn(-60_000) },
+      { id: 3, agent_id: "gemini", task_id: 8, status: "timed_out", access: "read", took: "20 min", note: evil, minutes: 20 },
+    ],
+    alerts: [{ kind: "low_usage", text: "codex has 3 % left " + evil }],
+    tasks: [
+      { id: 9, title: "T", status: "in_progress", created_by: "claude", assigned_to: "codex", claimed_by: "codex", metadata: { handovers: [{ from: "gemini", to: "codex", notes: evil }] } },
+      { id: 10, title: "Own", status: "in_progress", created_by: "claude", assigned_to: "claude", claimed_by: "claude" },
+    ],
+  });
+  const at = (id) => element(id).innerHTML;
+  assert.match(at("agentsRow"), /not listening/);
+  assert.match(at("agentsRow"), /Last used the bridge 3h ago/);
+  assert.equal(element("workersBox").style.display, "");
+  assert.equal(element("workerCount").textContent, "1 running");
+  assert.match(at("workersRow"), /data-stop-worker="4"/);
+  assert.doesNotMatch(at("workersRow"), /data-stop-worker="3"/, "Only what runs can be stopped");
+  assert.match(at("alertsStrip"), /Limit nearly used up/);
+  assert.match(at("tasksList"), /data-take-back="9"/);
+  assert.doesNotMatch(at("tasksList"), /data-take-back="10"/);
+  assert.match(at("tasksList"), /handed over 1×/);
+  for (const id of ["workersRow", "alertsStrip", "tasksList"]) assert.doesNotMatch(at(id), /<img/, id);
+  show({ session: { active: true }, workers: [] });
+  assert.equal(element("workersBox").style.display, "none");
+
   console.log("PASS: IDE extension on-demand auto-open, live refresh, and dismiss tests passed!");
 } finally {
   for (const d of disposables) {

@@ -37,6 +37,8 @@ async function spawnAgent(agentId) {
       BRIDGE_DB_PATH: testDb,
       BRIDGE_USAGE_DIR: tmpDir,
       BRIDGE_SKIP_LIVE_CLI: "1",
+      // The real logs of Codex must not decide what happens here
+      CODEX_HOME: path.join(tmpDir, "codex-home"),
     },
     stderr: "pipe",
   });
@@ -75,7 +77,9 @@ async function run() {
     assert.ok(toolNames.includes("wait_for_work"));
     assert.ok(toolNames.includes("file_lock"));
     assert.ok(toolNames.includes("shared_memory"));
-    assert.equal(toolNames.length, 14, `Expected 14 tools, got ${toolNames.length}: ${toolNames}`);
+    assert.ok(toolNames.includes("handover_task"));
+    assert.ok(toolNames.includes("worker"));
+    assert.equal(toolNames.length, 16, `Expected 16 tools, got ${toolNames.length}: ${toolNames}`);
 
     await gemini.call("register_agent", { role: "orchestrator", workspace: "C:\\Repo" });
     await claude.call("register_agent", { role: "implementer", workspace: "C:\\Repo" });
