@@ -25,12 +25,14 @@ export function findAgentProgram(agentId) {
 }
 
 /** Everything a worker needs to know: it can't ask, and it doesn't see the bridge. */
-export function buildPrompt({ agentId, task, workspace, access, minutes, policy = {} }) {
+export function buildPrompt({ agentId, task, workspace, access, minutes, policy = {}, lead = false }) {
   const files = task.files || [];
   const handovers = task.metadata?.handovers || [];
   const rules = Object.entries(policy).filter(([k]) => k !== "usage_guard");
   return [
-    `You are '${agentId}' and work alone in the background on task #${task.id} for '${task.created_by}': ${task.title}`,
+    lead
+      ? `You are '${agentId}' and lead a bridge session in the background, because your own window is asleep. This is task #${task.id}: ${task.title}`
+      : `You are '${agentId}' and work alone in the background on task #${task.id} for '${task.created_by}': ${task.title}`,
     `Folder: ${workspace}\nWork only in this folder.${access === "read" ? " Only read: don't change any file." : ""} You have about ${minutes} minutes. If that isn't enough, stop in time and report what is done and what is open.`,
     // Gemini ends the whole run without an answer when it asks for a command that nobody can allow
     agentId === "gemini" && access !== "auto" ? "Shell commands are refused here and would end your run: use only your own tools for reading, searching and editing files." : "",
@@ -40,43 +42,33 @@ export function buildPrompt({ agentId, task, workspace, access, minutes, policy 
       ? `Somebody worked on this before you:\n${handovers.map((h) => `- ${h.from || "nobody"}: ${h.notes || "no notes"}${h.files?.length ? ` (files: ${h.files.join(", ")})` : ""}`).join("\n")}\nLook at the state of these files first.`
       : "",
     `The task:\n${task.instructions}`,
-    "Nobody can answer questions, so decide yourself and say what you decided. Don't use the agent_bridge tools: your last message is your report. Say what you did, which files you changed, how you checked it and what is still open.",
+    `Nobody can answer questions, so decide yourself and say what you decided. ${lead ? "Use the agent_bridge tools to lead. If they don't work here, do the next step of the plan yourself." : "Don't use the agent_bridge tools."} Your last message is your report: what you did, which files you changed, how you checked it and what is still open.`,
   ].filter(Boolean).join("\n\n");
 }
 
-/** { args, input, readAnswer } for a program, or { error }. */
-export function buildCommand({ agentId, prompt, workspace, access, minutes, model = "", outFile, lastFile }) {
+/** { args, input } for a program that prints what it does line by line, or { error }. Activity reads it. */
+export function buildCommand({ agentId, prompt, workspace, access, minutes, model = "", lastFile, lead = false }) {
   const withModel = (flag) => (model ? [flag, model] : []);
-  const fromJson = (field) => () => {
-    const text = fs.readFileSync(outFile, "utf8");
-    try {
-      const answer = JSON.parse(text.slice(text.indexOf("{")));
-      return { text: String(answer[field] || ""), failed: answer.is_error === true || answer.status === "ERROR" };
-    } catch {
-      return { text: "", failed: true };
-    }
-  };
 
   if (agentId === "codex") {
     return {
       args: [
         "exec", "-C", workspace, "-s", access === "read" ? "read-only" : "workspace-write",
         ...(access === "read" ? ["--skip-git-repo-check"] : []),
-        "--color", "never", "-o", lastFile, ...withModel("-m"), "-",
+        "--json", "--color", "never", "-o", lastFile, ...withModel("-m"), "-",
       ],
       input: prompt,
-      readAnswer: () => ({ text: fs.existsSync(lastFile) ? fs.readFileSync(lastFile, "utf8").trim() : "", failed: false }),
     };
   }
   if (agentId === "claude") {
     return {
       args: [
-        "-p", "--output-format", "json",
+        "-p", "--output-format", "stream-json", "--verbose",
         "--permission-mode", { read: "plan", edit: "acceptEdits", auto: "auto" }[access],
-        "--strict-mcp-config", "--no-session-persistence", ...withModel("--model"),
+        ...(lead ? ["--allowedTools", "mcp__agent_bridge"] : ["--strict-mcp-config"]),
+        "--no-session-persistence", ...withModel("--model"),
       ],
       input: prompt,
-      readAnswer: fromJson("result"),
     };
   }
   if (agentId === "gemini") {
@@ -86,10 +78,9 @@ export function buildCommand({ agentId, prompt, workspace, access, minutes, mode
     return {
       args: [
         "-p", prompt, "--mode", { read: "plan", edit: "accept-edits", auto: "auto" }[access],
-        "--print-timeout", `${minutes}m`, "--output-format", "json", ...withModel("--model"),
+        "--print-timeout", `${minutes}m`, "--output-format", "stream-json", ...withModel("--model"),
       ],
       input: null,
-      readAnswer: fromJson("response"),
     };
   }
   return { error: `No command line program is known for '${agentId}'.` };

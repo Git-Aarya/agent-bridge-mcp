@@ -4,6 +4,8 @@
 // program that asked for it is closed, and it stops when the session is stopped.
 import fs from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
+import { Activity } from "./activity.mjs";
 import { BridgeStore } from "./store.mjs";
 import { buildCommand, buildPrompt, changedFiles, fileState, findAgentProgram, looksOutOfUsage } from "./agent-cli.mjs";
 
@@ -24,6 +26,36 @@ function tail(file, max) {
   } catch {
     return "";
   }
+}
+
+const activity = new Activity(job.agent_id, job.workspace);
+let readTo = 0;
+let rest = "";
+const letters = new StringDecoder("utf8");
+
+/** Reads what the program printed since the last look. True when there is a new step. */
+function follow(last = false) {
+  let news = false;
+  try {
+    const fd = fs.openSync(outFile, "r");
+    try {
+      const part = Buffer.alloc(256 * 1024);
+      for (let n; (n = fs.readSync(fd, part, 0, part.length, readTo)) > 0; readTo += n) rest += letters.write(part.subarray(0, n));
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+  const lines = rest.split("\n");
+  rest = last ? "" : lines.pop();
+  for (const line of lines) if (line.trim()) news = activity.line(line) || news;
+  return news;
+}
+
+function show() {
+  store.updateWorker(id, { activity: JSON.stringify(activity) });
+  store.writeLiveState();
 }
 
 /** Ends the program and everything it started. */
@@ -59,9 +91,9 @@ const command = program && task
       agentId: job.agent_id,
       prompt: buildPrompt({
         agentId: job.agent_id, task, workspace: job.workspace, access: job.access,
-        minutes: job.minutes, policy: store.getBridgeSession().policy,
+        minutes: job.minutes, policy: store.getBridgeSession().policy, lead: job.lead,
       }),
-      workspace: job.workspace, access: job.access, minutes: job.minutes, model: job.model, outFile, lastFile,
+      workspace: job.workspace, access: job.access, minutes: job.minutes, model: job.model, lastFile, lead: job.lead,
     })
   : { error: program ? `Task #${job.task_id} is gone.` : `The command line program of '${job.agent_id}' wasn't found.` };
 if (command.error) {
@@ -77,7 +109,7 @@ const child = spawn(program[0], [...program.slice(1), ...command.args], {
   windowsHide: true,
   // Its own group, so that everything it starts can be ended with it
   detached: process.platform !== "win32",
-  env: { ...process.env, BRIDGE_WORKER: String(id) },
+  env: { ...process.env, BRIDGE_WORKER: String(id), BRIDGE_LEAD: job.lead ? "1" : "" },
 });
 if (command.input !== null) {
   child.stdin.on("error", () => {});
@@ -87,7 +119,19 @@ store.updateWorker(id, { status: "running", pid: process.pid, child_pid: child.p
 store.writeLiveState();
 
 let ending = "";
+let news = false;
+let shownAt = 0;
 const watch = setInterval(() => {
+  news = follow() || news;
+  if (news && Date.now() - shownAt > 1900) {
+    try {
+      show();
+      news = false;
+      shownAt = Date.now();
+    } catch {
+      // the database is busy: show it next time
+    }
+  }
   let wanted = "";
   try {
     if (store.getWorker(id)?.status === "stopping" || !store.getBridgeSession().active) wanted = "stopped";
@@ -108,13 +152,12 @@ child.on("error", (err) => {
 
 child.on("exit", (code) => {
   clearInterval(watch);
-  let answer = { text: "", failed: true };
-  try {
-    answer = command.readAnswer();
-  } catch {
-    // no answer was written
-  }
-  const files = changedFiles(job.workspace, before, fileState(job.workspace));
+  follow(true);
+  const answer = { text: tail(lastFile, 200_000) || activity.answer, failed: activity.failed };
+  store.updateWorker(id, { activity: JSON.stringify(activity) });
+  // Whoever may only read didn't change what somebody else changed in the same folder meanwhile
+  const others = job.access === "read" && store.sharedFolder(id);
+  const files = others ? [] : changedFiles(job.workspace, before, fileState(job.workspace));
   const touched = files.length > 0 ? ` It changed ${files.length} file${files.length === 1 ? "" : "s"}: see the artifacts of the task.` : " It changed no files that Git knows of.";
   const took = store.getWorker(id)?.running_for || "";
   const who = `Background worker #${id} (${job.agent_id})`;
@@ -126,8 +169,8 @@ child.on("exit", (code) => {
   if (code === 0 && answer.text && !answer.failed) {
     return report("finished", code, { taskStatus: "review", note: `${who} finished after ${took}.${touched}`, result: answer.text, files });
   }
-  const last = tail(job.log_path, 700) || tail(outFile, 700);
-  const why = looksOutOfUsage(`${last} ${answer.text}`)
+  const last = [activity.problem, tail(job.log_path, 700)].filter(Boolean).join("\n") || activity.steps.map((s) => s.text).join("\n");
+  const why = looksOutOfUsage(last)
     ? `broke off: the limit of ${job.agent_id} is used up`
     : `ended without a report (exit code ${code})`;
   report("failed", code, { taskStatus: "blocked", note: `${who} ${why}.${touched} Log: ${job.log_path}${last ? `\n\nLast lines:\n${last}` : ""}`, result: answer.text || null, files });
