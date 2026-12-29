@@ -371,6 +371,9 @@ function buildWebviewHtml(webview) {
       padding-right: 4px;
     }
 
+    .task-card > details { display: inline-block; margin-right: 14px; }
+    .task-card > details[open] { display: block; margin-right: 0; }
+
     .task-card, .msg-card, .kv-card {
       background: var(--card);
       border: 1px solid var(--border);
@@ -1004,6 +1007,7 @@ function buildWebviewHtml(webview) {
       if (sess.project && sess.project.name) metaParts.push("Project: " + sess.project.name);
       if (sess.workspace) metaParts.push("Folder: " + sess.workspace);
       if (sess.started_by) metaParts.push("Started by: " + nameOf(sess.started_by));
+      if (active && sess.started_at) metaParts.push("Running for " + fmtSpan(Date.now() - Date.parse(sess.started_at)));
       document.getElementById("sessionMeta").textContent = metaParts.join("  |  ") || (active ? "Bridge active" : "Dormant until requested");
 
       // Alerts strip

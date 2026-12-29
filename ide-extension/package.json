@@ -2,7 +2,7 @@
   "name": "agent-bridge-dashboard",
   "displayName": "Agent Bridge Live Dashboard",
   "description": "Automatically opens a live Agent Bridge tab in your editor area next to code files whenever Claude Code, Gemini, and Codex collaborate on demand.",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "publisher": "local",
   "engines": {
     "vscode": "^1.85.0"
