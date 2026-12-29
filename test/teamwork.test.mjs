@@ -243,6 +243,12 @@ async function presence() {
   const status = await claude("bridge_status");
   assert.equal(status.online_agents.find((a) => a.agent_id === "codex").presence, "open");
   assert.ok(status.alerts.some((a) => a.kind === "stalled_task" && /30 min/.test(a.text)));
+
+  // An older bridge process closes the task and doesn't clear who had it
+  const direct = new BridgeStore(b.db);
+  direct.db.prepare("UPDATE tasks SET status = 'completed'").run();
+  direct.close();
+  assert.equal((await claude("bridge_status")).online_agents.find((a) => a.agent_id === "codex").current_task_id, undefined);
 }
 
 /** A stand-in for Codex: does what the task says and answers the way Codex does. */

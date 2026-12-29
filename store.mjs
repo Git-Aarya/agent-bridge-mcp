@@ -580,7 +580,17 @@ export class BridgeStore {
     const rows = this.db
       .prepare(`SELECT * FROM agent_sessions ${where} ORDER BY last_seen_at DESC`)
       .all(...params);
-    return rows.map((r) => this.formatSession(r));
+    // A task that somebody else closed or took over is nobody's current task any more
+    const holds = this.db.prepare(
+      "SELECT 1 FROM tasks WHERE id = ? AND claimed_by = ? AND status IN ('in_progress', 'blocked')"
+    );
+    return rows.map((r) =>
+      this.formatSession(
+        r.current_task_id && !holds.get(r.current_task_id, r.agent_id)
+          ? { ...r, current_task_id: null, progress_note: "", status: r.status === "busy" ? "idle" : r.status }
+          : r
+      )
+    );
   }
 
   formatSession(row) {
