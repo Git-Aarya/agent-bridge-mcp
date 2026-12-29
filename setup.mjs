@@ -11,7 +11,7 @@ const HOME = os.homedir();
 const REPO_DIR = __dirname;
 const SERVER_PATH = path.join(REPO_DIR, "server.mjs");
 const NODE_EXE = process.execPath;
-const BACKUP_DIR = path.join(REPO_DIR, "backups");
+const BACKUP_DIR = process.env.BRIDGE_BACKUP_DIR || path.join(REPO_DIR, "backups");
 const POINTER_FILE = path.join(HOME, ".agent-bridge.json");
 
 const RULE_START = "<!-- agent-bridge:start -->";
@@ -68,6 +68,11 @@ function readJsonSafe(filePath, fallback = {}) {
   return JSON.parse(raw);
 }
 
+/** Whether two JSON values are the same, so that files which other programs also write are left alone. */
+function sameJson(a, b) {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 function upsertFencedBlock(filePath, blockBody) {
   const block = `${RULE_START}\n${blockBody.trim()}\n${RULE_END}\n`;
   let existing = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "";
@@ -86,6 +91,7 @@ function upsertFencedBlock(filePath, blockBody) {
     const trimmed = existing.trimEnd();
     next = trimmed ? `${trimmed}\n\n${block}` : block;
   }
+  if (next === existing) return;
 
   backupFile(filePath);
   writeAtomic(filePath, next);
@@ -112,7 +118,8 @@ function tomlString(val) {
   return JSON.stringify(val);
 }
 
-function removeCodexTomlSection(raw) {
+/** Takes the bridge out of Codex' settings. What the user allowed for single tools stays with keepTools. */
+function removeCodexTomlSection(raw, { keepTools = false } = {}) {
   const lines = raw.split(/\r?\n/);
   const out = [];
   let skipping = false;
@@ -123,6 +130,7 @@ function removeCodexTomlSection(raw) {
       skipping =
         header === "mcp_servers.agent_bridge" ||
         header.startsWith("mcp_servers.agent_bridge.");
+      if (keepTools && header.startsWith("mcp_servers.agent_bridge.tools.")) skipping = false;
     }
     if (!skipping) out.push(line);
   }
@@ -155,6 +163,20 @@ You have access to the global \`agent_bridge\` MCP server connecting Claude Code
 - When explicitly invoked, start/join with \`bridge_session(action="start", goal=..., workspace=...)\` (which opens the live IDE dashboard tab), coordinate via \`register_agent\`, \`send_message\`, \`delegate_task\`, \`claim_task\`, \`update_task\`, \`file_lock\`, \`shared_memory\`, and \`wait_for_work\`, and stop immediately if \`session_stopped: true\` or when asked to stop (\`bridge_session(action="stop")\`).`;
 }
 
+// What good and bad days with three agents taught us; the same for whoever leads.
+const LEADING = `
+## Leading well
+
+- **Look at the limits first.** \`bridge_status\` says what everybody has left (\`limits\`) and who is really listening (\`presence\`). Give nobody more than fits into what is left. Your own limit counts too: hand over in time.
+- **Small tasks with an end.** One outcome per task, with the files, how to check it, and what not to touch. Two short tasks beat one long one that breaks off half way.
+- **One folder per writer.** Two agents that change the same folder get in each other's way. Use a \`git worktree\` for each, or give one of them only reading and testing.
+- **Hand over early.** \`handover_task\` as soon as somebody runs low, with notes on what is done, what is open and which files are half finished. \`from_agent\` takes back everything at once. Go on only when the old holder has stopped.
+- **Nobody listening?** \`worker(action="start", task_id=..., access="read"|"edit"|"auto", minutes=...)\` runs a task with that agent's command line program and reports back. Only when the user wants the others to work by themselves. Take a smaller \`model\` for simple checks.
+- **Check what comes back.** A report is a claim. Look at the changes and run the tests before you approve a task in \`review\`.
+- **Long reports belong into a file** in the workspace. Send the path and three sentences.
+- **Act on \`warnings\` and \`alerts\`** in the answers, and tell the user in one line what you did about them.
+`;
+
 const GEMINI_SKILL = `---
 name: bridge
 description: >-
@@ -180,12 +202,12 @@ Only follow this workflow when the user explicitly requests cross-agent collabor
 ### 2. Listen (Worker Loop)
 1. Call \`bridge_session(action="status")\`; if inactive and the user asked you to start listening, call \`bridge_session(action="start", workspace="<current project path>")\`.
 2. Call \`register_agent(role="<implementer|reviewer|worker>", workspace="<current project path>", status="listening")\`.
-3. Loop calling \`wait_for_work(timeout_seconds=45)\`. Exit immediately if \`session_stopped: true\`. Claim ready tasks with \`claim_task\`, acquire \`file_lock\` before editing shared files, release locks after editing, and report results with \`update_task\`.
+3. Loop calling \`wait_for_work(timeout_seconds=45)\`. Exit immediately if \`session_stopped: true\`. Claim ready tasks with \`claim_task\`, acquire \`file_lock\` before editing shared files, release locks after editing, and report results with \`update_task\`. When \`your_limits\` gets low, pass the rest on with \`handover_task\` before it breaks off.
 
 ### 3. Quick Message or Stop
 - Message: \`send_message(to="claude"|"codex"|"all", subject=..., body=...)\`.
 - Stop: \`bridge_session(action="stop")\` and \`file_lock(action="release_all")\`.
-`;
+${LEADING}`;
 
 const CLAUDE_COMMAND = `---
 description: On-demand multi-agent collaboration with Gemini and Codex via the global agent_bridge MCP (usage: /bridge [orchestrate <goal> | listen [role] | ask <gemini|codex|all> <msg> | status | stop])
@@ -202,13 +224,15 @@ Follow these steps based on the user's arguments:
 3. **If \`listen\` / \`worker\` / \`wait\`**:
    - Call \`bridge_session(action="start", goal="Claude Code listening", workspace="<current workspace>")\` if no session is active yet.
    - Call \`register_agent(role="<requested role or implementer>", workspace="<current workspace>", status="listening")\`.
-   - Call \`wait_for_work(timeout_seconds=45)\` in a loop. Exit immediately if \`session_stopped: true\`. Claim ready tasks with \`claim_task\`, acquire \`file_lock\` before editing files, release locks after editing, and report results with \`update_task\`.
+   - Call \`wait_for_work(timeout_seconds=45)\` in a loop. Exit immediately if \`session_stopped: true\`. Claim ready tasks with \`claim_task\`, acquire \`file_lock\` before editing files, release locks after editing, and report results with \`update_task\`. When \`your_limits\` gets low, pass the rest on with \`handover_task\` before it breaks off.
 4. **If \`ask <target> <message>\` or general message**:
    - Ensure session is active and send via \`send_message\`.
 5. **If \`orchestrate <goal>\` or any collaborative task**:
    - Call \`bridge_session(action="start", goal="<goal>", workspace="<current workspace>")\`.
    - Register as \`orchestrator\` with \`register_agent\`, save the plan to \`shared_memory\`, delegate subtasks to \`gemini\` and/or \`codex\` with \`delegate_task\` (passing \`workspace\`, \`files\`, and \`depends_on\`), wait with \`wait_for_work(watch_task_ids=..., wait_mode="all")\`, and synthesize final results.
-`;
+6. **If \`handover [to]\` / \`take back <agent>\`**:
+   - Pass on what you have, or take back what that agent has, with \`handover_task\` and notes on the state of the work.
+${LEADING}`;
 
 const CODEX_SKILL = `---
 name: bridge
@@ -230,7 +254,7 @@ Only use \`agent_bridge\` tools when explicitly requested by the user. Stay comp
 3. Loop calling \`wait_for_work(timeout_seconds=45)\`.
    - Stop immediately if \`session_stopped: true\`.
    - For \`unread_messages\`, read and respond via \`send_message\`.
-   - For \`ready_tasks\`, call \`claim_task\`, acquire \`file_lock\` before editing shared files, complete the work/tests/review, release locks, and call \`update_task(status="completed"|"review"|"blocked", result=..., artifacts=...)\`.
+   - For \`ready_tasks\`, call \`claim_task\`, acquire \`file_lock\` before editing shared files, complete the work/tests/review, release locks, and call \`update_task(status="completed"|"review"|"blocked", result=..., artifacts=...)\`. When \`your_limits\` gets low, pass the rest on with \`handover_task\` before it breaks off.
 
 ### 2. Orchestrate (Lead & Delegate)
 1. Call \`bridge_session(action="start", goal="<concise goal>", workspace="<current project path>")\`.
@@ -242,7 +266,7 @@ Only use \`agent_bridge\` tools when explicitly requested by the user. Stay comp
 ### 3. Quick Message or Stop
 - Message: \`send_message(to="claude"|"gemini"|"all", subject=..., body=...)\`.
 - Stop: \`bridge_session(action="stop")\` and \`file_lock(action="release_all")\`.
-`;
+${LEADING}`;
 
 // -------------------- Client Installers --------------------
 
@@ -289,11 +313,16 @@ function configureGemini() {
     } else {
       const d = readJsonSafe(cfgPath, {});
       if (!d.mcpServers || typeof d.mcpServers !== "object") d.mcpServers = {};
-      d.mcpServers.agent_bridge = {
+      const entry = {
         command: NODE_EXE,
         args: ["--no-warnings", SERVER_PATH],
         env: { BRIDGE_AGENT_ID: "gemini" },
       };
+      if (sameJson(d.mcpServers.agent_bridge, entry)) {
+        log(`Gemini MCP is up to date in ${cfgPath}`);
+        continue;
+      }
+      d.mcpServers.agent_bridge = entry;
       backupFile(cfgPath);
       writeAtomic(cfgPath, JSON.stringify(d, null, 2) + "\n");
       log(`Configured Gemini MCP in ${cfgPath}`);
@@ -362,18 +391,26 @@ function configureClaude() {
 
   const d = readJsonSafe(claudeJson, {});
   if (!d.mcpServers || typeof d.mcpServers !== "object") d.mcpServers = {};
-  d.mcpServers.agent_bridge = {
+  const entry = {
     type: "stdio",
     command: NODE_EXE,
     args: ["--no-warnings", SERVER_PATH],
     env: { BRIDGE_AGENT_ID: "claude" },
   };
-  backupFile(claudeJson);
-  writeAtomic(claudeJson, JSON.stringify(d, null, 2) + "\n");
-  log(`Configured Claude Code MCP in ${claudeJson}`);
+  // Claude Code writes this file all the time while it runs, so touch it only when needed
+  if (sameJson(d.mcpServers.agent_bridge, entry)) {
+    log(`Claude Code MCP is up to date in ${claudeJson}`);
+  } else {
+    d.mcpServers.agent_bridge = entry;
+    backupFile(claudeJson);
+    writeAtomic(claudeJson, JSON.stringify(d, null, 2) + "\n");
+    log(`Configured Claude Code MCP in ${claudeJson}`);
+  }
 
   const s = readJsonSafe(claudeSettings, {});
-  if (!s.statusLine || String(s?.statusLine?.command || "").includes("claude-statusline.mjs")) {
+  if (String(s?.statusLine?.command || "").includes(statusLineScript)) {
+    log(`Claude Code statusLine is up to date in ${claudeSettings}`);
+  } else if (!s.statusLine || String(s?.statusLine?.command || "").includes("claude-statusline.mjs")) {
     s.statusLine = { type: "command", command: statusLineCmd };
     backupFile(claudeSettings);
     writeAtomic(claudeSettings, JSON.stringify(s, null, 2) + "\n");
@@ -413,11 +450,15 @@ function configureCodex() {
   }
 
   const existing = fs.existsSync(codexToml) ? fs.readFileSync(codexToml, "utf8") : "";
-  const base = existing ? removeCodexTomlSection(existing).trimEnd() : "";
+  const base = existing ? removeCodexTomlSection(existing, { keepTools: true }).trimEnd() : "";
   const next = (base ? `${base}\n\n` : "") + buildCodexTomlBlock();
-  backupFile(codexToml);
-  writeAtomic(codexToml, next);
-  log(`Configured Codex MCP in ${codexToml}`);
+  if (existing.replace(/\r\n/g, "\n").includes(buildCodexTomlBlock().trim())) {
+    log(`Codex MCP is up to date in ${codexToml}`);
+  } else {
+    backupFile(codexToml);
+    writeAtomic(codexToml, next);
+    log(`Configured Codex MCP in ${codexToml}`);
+  }
 
   upsertFencedBlock(codexAgentsMd, makeGlobalRule("`$bridge`"));
   log(`Installed dormant-by-default rule in ${codexAgentsMd}`);
@@ -468,7 +509,11 @@ function configureIdeExtension() {
     }
 
     if (!DRY_RUN) {
-      fs.rmSync(targetDir, { recursive: true, force: true });
+      // This version and older ones: two at once would open two dashboards
+      const mine = new RegExp(`^${extId.replace(/[.]/g, "\\.")}-\\d+\\.\\d+\\.\\d+$`, "i");
+      for (const name of fs.readdirSync(dir)) {
+        if (mine.test(name)) fs.rmSync(path.join(dir, name), { recursive: true, force: true });
+      }
       fs.mkdirSync(targetDir, { recursive: true });
       fs.copyFileSync(path.join(srcDir, "package.json"), path.join(targetDir, "package.json"));
       fs.copyFileSync(path.join(srcDir, "extension.js"), path.join(targetDir, "extension.js"));
@@ -482,6 +527,12 @@ function configureIdeExtension() {
     let posixPath = "/" + targetDir.replace(/\\/g, "/").replace(/^\/+/, "");
     if (/^\/[A-Z]:\//.test(posixPath)) {
       posixPath = "/" + posixPath[1].toLowerCase() + posixPath.slice(2);
+    }
+
+    const known = entries.find((e) => String(e?.identifier?.id || "").toLowerCase() === extId.toLowerCase());
+    if (known?.version === pkg.version && known?.relativeLocation === folderName && filtered.length === entries.length - 1) {
+      log(`Updated the IDE dashboard extension in ${label}`);
+      continue;
     }
 
     filtered.push({
