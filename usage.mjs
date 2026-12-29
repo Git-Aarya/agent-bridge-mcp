@@ -28,6 +28,16 @@ const CLAUDE_USAGE_ARGS = [
   "--max-budget-usd", "0.01",
 ];
 
+// Codex' own program answers in about a second and costs no model request.
+const CODEX_USAGE_TTL_MS = 2 * 60_000;
+const CODEX_USAGE_FORCE_GAP_MS = 10_000;
+const CODEX_USAGE_TIMEOUT_MS = 10_000;
+const CODEX_LIMITS_SCRIPT = path.join(__dirname, "codex-limits.mjs");
+// A reading older than this is shown, but nobody should plan with it.
+const STALE_AFTER_MS = 15 * 60_000;
+const IDE_DIRS = [".antigravity-ide", ".antigravity", ".vscode", ".vscode-insiders", ".cursor", ".windsurf"];
+
+let codexRefreshInFlight = false;
 let agyRefreshInFlight = false;
 let claudeRefreshInFlight = false;
 
@@ -302,6 +312,121 @@ function triggerAgyUsageRefreshAsync(agyBin, cachePath) {
   }
 }
 
+function listDir(dir) {
+  try {
+    return fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+}
+
+/** Codex' program: the newest one bundled with an IDE extension, else a terminal install. */
+export function findCodexBinary({ home = os.homedir() } = {}) {
+  if (process.env.CODEX_BIN && fs.existsSync(process.env.CODEX_BIN)) {
+    return process.env.CODEX_BIN;
+  }
+  const exe = process.platform === "win32" ? "codex.exe" : "codex";
+  const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
+  const found = [];
+  for (const ide of IDE_DIRS) {
+    const dir = path.join(home, ide, "extensions");
+    for (const name of listDir(dir)) {
+      const version = name.match(/^openai\.chatgpt-(\d+\.\d+\.\d+)/)?.[1];
+      if (!version) continue;
+      for (const target of listDir(path.join(dir, name, "bin"))) {
+        const bin = path.join(dir, name, "bin", target, exe);
+        if (target.includes(arch) && fs.existsSync(bin)) found.push({ version, bin });
+      }
+    }
+  }
+  if (found.length > 0) {
+    found.sort((a, b) => compareVersions(b.version, a.version));
+    return found[0].bin;
+  }
+  const terminal = [path.join(home, ".local", "bin", exe)];
+  if (process.platform !== "win32") terminal.push("/opt/homebrew/bin/codex", "/usr/local/bin/codex");
+  return terminal.find((p) => fs.existsSync(p)) || null;
+}
+
+function windowLabel(minutes) {
+  return minutes >= 1440 ? `${Math.round(minutes / 1440)}d limit` : `${Math.round(minutes / 60)}h limit`;
+}
+
+/** The answer of `account/rateLimits/read` from Codex' app server. */
+export function parseCodexLimits(rawText) {
+  let answer;
+  try {
+    answer = JSON.parse(String(rawText || "").trim());
+  } catch {
+    return null;
+  }
+  const main = answer?.rateLimits;
+  if (!main) return null;
+  const extra = Object.values(answer.rateLimitsByLimitId || {}).filter((b) => b && b.limitId !== main.limitId);
+  const quotas = [];
+  for (const bucket of [main, ...extra]) {
+    for (const [window, fallback] of [[bucket.primary, 300], [bucket.secondary, 10080]]) {
+      if (typeof window?.usedPercent !== "number") continue;
+      const name = bucket === main ? "" : bucket.limitName || bucket.limitId || "";
+      const label = windowLabel(Number(window.windowDurationMins || fallback));
+      const q = normalizeQuota({
+        label: name ? `${label} (${name})` : label,
+        used_percent: window.usedPercent,
+        resets_at: window.resetsAt ? new Date(Number(window.resetsAt) * 1000).toISOString() : null,
+      });
+      if (q) quotas.push(q);
+    }
+  }
+  if (quotas.length === 0) return null;
+  return {
+    updated_at: new Date().toISOString(),
+    source: "codex_app_server",
+    plan: main.planType || "",
+    quotas,
+  };
+}
+
+function refreshCodexUsage(codexBin, dataDir, { sync, forceRefresh, ttlMs }) {
+  const cachePath = path.join(dataDir, "codex-usage.json");
+  const attemptPath = path.join(dataDir, "codex-usage-check.json");
+  const lastReading = pastMs(readJsonFile(cachePath)?.updated_at);
+  // Shared by all bridge processes, so that a failing lookup is not repeated by each of them.
+  const lastAttempt = pastMs(readJsonFile(attemptPath)?.attempted_at);
+  const now = Date.now();
+  const due = forceRefresh
+    ? now - lastAttempt >= CODEX_USAGE_FORCE_GAP_MS
+    : now - Math.max(lastReading, lastAttempt) >= ttlMs;
+  if (!due || codexRefreshInFlight) return;
+  const resolvedBin = codexBin !== undefined ? codexBin : findCodexBinary();
+  if (!resolvedBin) return;
+  writeJsonAtomic(attemptPath, { attempted_at: new Date(now).toISOString() });
+
+  const args = ["--no-warnings", CODEX_LIMITS_SCRIPT, ...[].concat(resolvedBin)];
+  const options = { encoding: "utf8", timeout: CODEX_USAGE_TIMEOUT_MS, windowsHide: true, cwd: __dirname };
+  const store = (out) => {
+    const reading = parseCodexLimits(out);
+    if (reading) writeJsonAtomic(cachePath, reading);
+  };
+  if (sync) {
+    try {
+      store(execFileSync(process.execPath, args, { ...options, stdio: ["ignore", "pipe", "ignore"] }));
+    } catch {
+      // non-fatal: keep the last reading
+    }
+    return;
+  }
+  codexRefreshInFlight = true;
+  try {
+    const child = execFile(process.execPath, args, options, (err, stdout) => {
+      codexRefreshInFlight = false;
+      if (!err) store(stdout);
+    });
+    child.unref?.();
+  } catch {
+    codexRefreshInFlight = false;
+  }
+}
+
 function compareVersions(a, b) {
   const pa = String(a).split(".").map(Number);
   const pb = String(b).split(".").map(Number);
@@ -322,15 +447,9 @@ export function findClaudeBinary({ home = os.homedir() } = {}) {
   }
   const exe = process.platform === "win32" ? "claude.exe" : "claude";
   const found = [];
-  for (const ide of [".antigravity-ide", ".antigravity", ".vscode", ".vscode-insiders", ".cursor", ".windsurf"]) {
+  for (const ide of IDE_DIRS) {
     const dir = path.join(home, ide, "extensions");
-    let names = [];
-    try {
-      names = fs.readdirSync(dir);
-    } catch {
-      continue;
-    }
-    for (const name of names) {
+    for (const name of listDir(dir)) {
       const version = name.match(/^anthropic\.claude-code-(\d+\.\d+\.\d+)/)?.[1];
       if (!version || compareVersions(version, CLAUDE_USAGE_MIN_VERSION) < 0) continue;
       const bin = path.join(dir, name, "resources", "native-binary", exe);
@@ -445,10 +564,38 @@ function refreshClaudeUsage(claudeBin, dataDir, { sync, forceRefresh, ttlMs }) {
   }
 }
 
-export function collectCodexUsage({ codexDir = path.join(os.homedir(), ".codex") } = {}) {
+export function collectCodexUsage({
+  codexDir = process.env.CODEX_HOME || path.join(os.homedir(), ".codex"),
+  dataDir = BRIDGE_DATA_DIR,
+  codexBin = undefined, // path, or [program, ...leading arguments]
+  skipLiveCli = process.env.BRIDGE_SKIP_LIVE_CLI === "1",
+  allowSyncCli = false,
+  forceRefresh = false,
+  codexTtlMs = CODEX_USAGE_TTL_MS,
+} = {}) {
+  if (!skipLiveCli) {
+    refreshCodexUsage(codexBin, dataDir, {
+      sync: allowSyncCli || forceRefresh,
+      forceRefresh,
+      ttlMs: codexTtlMs,
+    });
+  }
+  const live = readJsonFile(path.join(dataDir, "codex-usage.json"));
   const sessionsDir = path.join(codexDir, "sessions");
   const files = collectRecentFiles(sessionsDir, { ext: ".jsonl", maxDepth: 4, maxFiles: 8 });
   if (files.length === 0) {
+    if (live?.quotas?.length > 0) {
+      return {
+        agent_id: "codex",
+        label: "Codex",
+        source: live.source || "codex_app_server",
+        available: true,
+        model: "codex",
+        plan: live.plan || "",
+        ...quotaFields(live.quotas, live.updated_at, live.source || "codex_app_server"),
+        updated_at: live.updated_at || null,
+      };
+    }
     return {
       agent_id: "codex",
       label: "Codex",
@@ -461,7 +608,9 @@ export function collectCodexUsage({ codexDir = path.join(os.homedir(), ".codex")
   let latestTimestamp = null;
   let latestModel = "";
 
+  // Several sessions can run at once, so the newest reading counts, not the newest file.
   for (const f of files) {
+    if (latestTimestamp && f.mtimeMs < Date.parse(latestTimestamp)) break;
     const tail = readTailText(f.path);
     if (!tail) continue;
     const lines = tail.split(/\r?\n/);
@@ -477,12 +626,15 @@ export function collectCodexUsage({ codexDir = path.join(os.homedir(), ".codex")
           // ignore malformed line
         }
       }
-      if (!latestTokenCount && line.includes('"token_count"')) {
+      if (line.includes('"token_count"')) {
         try {
           const obj = JSON.parse(line);
           if (obj?.payload?.type === "token_count" && (obj.payload.info || obj.payload.rate_limits)) {
-            latestTokenCount = obj.payload;
-            latestTimestamp = obj.timestamp || new Date(f.mtimeMs).toISOString();
+            const at = obj.timestamp || new Date(f.mtimeMs).toISOString();
+            if (!latestTimestamp || Date.parse(at) > Date.parse(latestTimestamp)) {
+              latestTokenCount = obj.payload;
+              latestTimestamp = at;
+            }
             break;
           }
         } catch {
@@ -490,7 +642,6 @@ export function collectCodexUsage({ codexDir = path.join(os.homedir(), ".codex")
         }
       }
     }
-    if (latestTokenCount) break;
   }
 
   if (!latestTokenCount) {
@@ -516,25 +667,24 @@ export function collectCodexUsage({ codexDir = path.join(os.homedir(), ".codex")
 
   const quotas = [];
   if (rl.primary && typeof rl.primary.used_percent === "number") {
-    const mins = Number(rl.primary.window_minutes || 300);
-    const label = mins >= 1440 ? `${Math.round(mins / 1440)}d limit` : `${Math.round(mins / 60)}h limit`;
     const q = normalizeQuota({
-      label,
+      label: windowLabel(Number(rl.primary.window_minutes || 300)),
       used_percent: rl.primary.used_percent,
       resets_at: rl.primary.resets_at ? new Date(Number(rl.primary.resets_at) * 1000).toISOString() : null,
     });
     if (q) quotas.push(q);
   }
   if (rl.secondary && typeof rl.secondary.used_percent === "number") {
-    const mins = Number(rl.secondary.window_minutes || 10080);
-    const label = mins >= 1440 ? `${Math.round(mins / 1440)}d limit` : `${Math.round(mins / 60)}h limit`;
     const q = normalizeQuota({
-      label,
+      label: windowLabel(Number(rl.secondary.window_minutes || 10080)),
       used_percent: rl.secondary.used_percent,
       resets_at: rl.secondary.resets_at ? new Date(Number(rl.secondary.resets_at) * 1000).toISOString() : null,
     });
     if (q) quotas.push(q);
   }
+
+  // Codex only writes its limits down while it works, so what it says itself is usually newer.
+  const useLive = live?.quotas?.length > 0 && !(Date.parse(live.updated_at || "") < Date.parse(latestTimestamp || ""));
 
   return {
     agent_id: "codex",
@@ -542,14 +692,16 @@ export function collectCodexUsage({ codexDir = path.join(os.homedir(), ".codex")
     source: "local_log",
     available: true,
     model: latestModel || rl.limit_name || "codex",
-    plan: rl.plan_type || "",
+    plan: rl.plan_type || live?.plan || "",
     context_used: contextUsed,
     context_limit: contextLimit,
     context_percent: contextPercent,
     session_total_tokens: Number(totalUsage.total_tokens || 0),
     session_cached_tokens: Number(totalUsage.cached_input_tokens || 0),
     session_output_tokens: Number(totalUsage.output_tokens || 0),
-    ...quotaFields(quotas, latestTimestamp, "local_log"),
+    ...(useLive
+      ? quotaFields(live.quotas, live.updated_at, live.source || "codex_app_server")
+      : quotaFields(quotas, latestTimestamp, "local_log")),
     updated_at: latestTimestamp,
   };
 }
@@ -782,6 +934,57 @@ export function collectGeminiUsage({
     ...quotaFields(reportedFile?.quotas, reportedFile?.updated_at, reportedFile?.source || "agy_cli"),
     updated_at: reportedFile?.updated_at || updatedAt,
   };
+}
+
+/** "2 h 5 min" for a number of milliseconds. */
+export function spanText(ms) {
+  const minutes = Math.max(0, Math.round(Number(ms) / 60_000));
+  if (minutes < 1) return "less than a minute";
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return minutes % 60 ? `${hours} h ${minutes % 60} min` : `${hours} h`;
+  const days = Math.floor(hours / 24);
+  return hours % 24 ? `${days} d ${hours % 24} h` : `${days} d`;
+}
+
+const LIMIT_FILES = { claude: "claude-usage.json", codex: "codex-usage.json", gemini: "gemini-usage.json" };
+
+/**
+ * What is left of one agent's limits, for deciding who gets a task. Reads only the stored
+ * readings, so it is quick enough for every tool call. A limit whose reset time has passed counts
+ * as full again, and an old reading is marked, because nobody should plan with it.
+ */
+export function readLimits(agentId, { dataDir = BRIDGE_DATA_DIR, now = Date.now(), codexDir } = {}) {
+  const file = LIMIT_FILES[agentId];
+  if (!file) return null;
+  const stored = readJsonFile(path.join(dataDir, file));
+  let quotas = stored?.quotas;
+  let readAt = stored?.quotas_updated_at || stored?.updated_at || null;
+  if (agentId === "codex") {
+    const usage = collectCodexUsage({ dataDir, skipLiveCli: true, ...(codexDir ? { codexDir } : {}) });
+    if (usage.quotas?.length > 0) {
+      quotas = usage.quotas;
+      readAt = usage.quotas_updated_at;
+    }
+  }
+  const limits = (Array.isArray(quotas) ? quotas : []).map(normalizeQuota).filter(Boolean).map((q) => {
+    const resetMs = Date.parse(q.resets_at || "");
+    const passed = Number.isFinite(resetMs) && resetMs <= now;
+    return {
+      label: q.label,
+      left_percent: passed ? 100 : q.remaining_percent,
+      ...(passed ? { reset_since_reading: true } : {}),
+      ...(Number.isFinite(resetMs) && !passed ? { resets_at: q.resets_at, resets_in: spanText(resetMs - now) } : {}),
+    };
+  });
+  if (limits.length === 0) return null;
+  const age = now - Date.parse(readAt || "");
+  const stale = !(age <= STALE_AFTER_MS);
+  const lowest = limits.reduce((a, b) => (b.left_percent < a.left_percent ? b : a));
+  const text = limits
+    .map((l) => `${l.label} ${l.left_percent} % left${l.reset_since_reading ? " (just reset)" : l.resets_in ? ` (resets in ${l.resets_in})` : ""}`)
+    .join(", ") + `; read ${Number.isFinite(age) ? `${spanText(age)} ago` : "at an unknown time"}${stale ? ", so it may be out of date" : ""}`;
+  return { agent_id: agentId, limits, lowest, read_at: readAt, stale, text };
 }
 
 function mergeReportedUsage(localEntry, agentSessions = []) {
