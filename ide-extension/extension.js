@@ -622,16 +622,22 @@ function buildWebviewHtml(webview) {
       return "agent-other";
     }
 
+    // The bridge says how far the PC's clock is from UTC: the editor may not know the newest rule for it
+    let clockShift = 0;
+    function onClock(time) {
+      return new Date(new Date(time).getTime() + clockShift);
+    }
+
     function fmtTime(iso) {
       if (!iso) return "";
-      try { return new Date(iso).toLocaleTimeString(); } catch { return iso; }
+      try { return onClock(iso).toLocaleTimeString(); } catch { return iso; }
     }
 
     function fmtReset(iso) {
       if (!iso) return "";
       try {
-        const d = new Date(iso);
-        const diffMs = d.getTime() - Date.now();
+        const d = onClock(iso);
+        const diffMs = new Date(iso).getTime() - Date.now();
         if (diffMs > 20 * 3600 * 1000) {
           return d.toLocaleDateString([], { month: "short", day: "numeric" }) + " " +
             d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -688,7 +694,7 @@ function buildWebviewHtml(webview) {
       const readAt = Date.parse(u.quotas_updated_at || "");
       const parts = [];
       if (Number.isFinite(readAt)) {
-        const clock = new Date(readAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+        const clock = onClock(readAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
         parts.push("Limits updated " + fmtAge(u.quotas_updated_at), clock);
       } else {
         parts.push("Limits read at an unknown time");
@@ -764,6 +770,9 @@ function buildWebviewHtml(webview) {
     }
 
     function render(state) {
+      clockShift = state && Number.isFinite(state.timezone_offset)
+        ? (new Date().getTimezoneOffset() - state.timezone_offset) * 60000
+        : 0;
       if (!state) {
         lastUsage = null;
         document.getElementById("sessionPill").className = "status-pill inactive";
