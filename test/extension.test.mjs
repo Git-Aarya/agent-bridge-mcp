@@ -272,22 +272,34 @@ try {
   // Workers, handovers, presence and hints; nothing that an agent wrote may become markup
   const evil = '<img src=x onerror=alert(1)>"';
   show({
-    session: { active: true },
-    agents: [{ agent_id: "codex", status: "online", presence: "open", last_call_at: isoIn(-3.5 * 3_600_000) }],
+    session: { active: true, overtime: { active: true, lead: "claude", until: isoIn(3_600_000), next_wake: isoIn(600_000), log: [{ at: isoIn(0), text: "Gave #9 to codex " + evil }] } },
+    connections: { claude: { connected: 1, callable: true }, codex: { connected: 0, callable: true }, gemini: { connected: 0, callable: false } },
+    usage: { tools: ["gemini", "claude", "codex"].map((id) => tool(id)) },
+    agents: [
+      { agent_id: "codex", status: "online", presence: "open", last_call_at: isoIn(-3.5 * 3_600_000), runs: { all: 2, live: 1 } },
+      { agent_id: "gemini", presence: "offline", last_call_at: isoIn(-600_000) },
+    ],
     workers: [
-      { id: 4, agent_id: "codex", task_id: 9, status: "running", access: "edit", minutes: 20, started_at: isoIn(-60_000) },
+      { id: 4, agent_id: "codex", task_id: 9, status: "running", access: "edit", minutes: 20, started_at: isoIn(-61_000), title: "T" + evil, model: "small",
+        activity: { count: 23, steps: [{ at: isoIn(-5000), text: "Reads a.js" }, { at: isoIn(-1000), text: "Runs " + evil }] } },
       { id: 3, agent_id: "gemini", task_id: 8, status: "timed_out", access: "read", took: "20 min", note: evil, minutes: 20 },
     ],
     alerts: [{ kind: "low_usage", text: "codex has 3 % left " + evil }],
     tasks: [
       { id: 9, title: "T", status: "in_progress", created_by: "claude", assigned_to: "codex", claimed_by: "codex", metadata: { handovers: [{ from: "gemini", to: "codex", notes: evil }] } },
+      { id: 8, title: "Old", status: "completed", created_by: "claude", assigned_to: "gemini", run: { status: "timed_out", took: "20 min", note: evil } },
       { id: 10, title: "Own", status: "in_progress", created_by: "claude", assigned_to: "claude", claimed_by: "claude" },
     ],
   });
   const at = (id) => element(id).innerHTML;
   assert.match(at("agentsRow"), /not listening/);
-  assert.match(at("agentsRow"), /Last used the bridge 3h ago/);
-  assert.equal(element("workersBox").style.display, "");
+  assert.match(at("agentsRow"), /last used the bridge 3h ago · 2 background runs, 1 now/);
+  assert.match(at("agentsRow"), /lane-gemini[\s\S]*offline</, "Who left stays in the list");
+  assert.match(at("usageRow"), /lane-claude[\s\S]*Connected[\s\S]*lane-codex[\s\S]*Can be called[\s\S]*lane-gemini[\s\S]*Not available/);
+  assert.match(at("workersRow"), /Reads a\.js[\s\S]*worker-now[\s\S]*Runs [\s\S]*1 min of 20 min/);
+  assert.doesNotMatch(at("workersRow"), /timed out/, "Only what runs is shown as working");
+  assert.match(at("tasksList"), /Open[\s\S]*#9 T[\s\S]*Finished[\s\S]*timed out after 20 min/);
+  assert.match(at("overtimeBar"), /Claude leads[\s\S]*Gave #9/);
   assert.equal(element("workerCount").textContent, "1 running");
   assert.match(at("workersRow"), /data-stop-worker="4"/);
   assert.doesNotMatch(at("workersRow"), /data-stop-worker="3"/, "Only what runs can be stopped");
@@ -295,9 +307,9 @@ try {
   assert.match(at("tasksList"), /data-take-back="9"/);
   assert.doesNotMatch(at("tasksList"), /data-take-back="10"/);
   assert.match(at("tasksList"), /handed over 1×/);
-  for (const id of ["workersRow", "alertsStrip", "tasksList"]) assert.doesNotMatch(at(id), /<img/, id);
+  for (const id of ["workersRow", "alertsStrip", "tasksList", "overtimeBar"]) assert.doesNotMatch(at(id), /<img/, id);
   show({ session: { active: true }, workers: [] });
-  assert.equal(element("workersBox").style.display, "none");
+  assert.match(at("workersRow"), /Nobody works in the background/);
 
   // The PC's clock can be ahead of the one built into the editor: times follow the PC
   const noon = new Date(2026, 5, 15, 12, 0, 0);

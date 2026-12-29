@@ -71,6 +71,8 @@ async function run() {
     // 1. Tool discovery & dormant-by-default presence
     const toolsList = await gemini.client.listTools();
     const toolNames = toolsList.tools.map((t) => t.name);
+    // Every agent reads this list in every session, also in those that never use the bridge
+    assert.ok(JSON.stringify(toolsList.tools).length < 18_000, "The list of tools has to stay short");
     assert.ok(toolNames.includes("bridge_session"));
     assert.ok(toolNames.includes("bridge_status"));
     assert.ok(toolNames.includes("delegate_task"));
@@ -79,7 +81,7 @@ async function run() {
     assert.ok(toolNames.includes("shared_memory"));
     assert.ok(toolNames.includes("handover_task"));
     assert.ok(toolNames.includes("worker"));
-    assert.equal(toolNames.length, 16, `Expected 16 tools, got ${toolNames.length}: ${toolNames}`);
+    assert.equal(toolNames.length, 17, `Expected 17 tools, got ${toolNames.length}: ${toolNames}`);
 
     await gemini.call("register_agent", { role: "orchestrator", workspace: "C:\\Repo" });
     await claude.call("register_agent", { role: "implementer", workspace: "C:\\Repo" });

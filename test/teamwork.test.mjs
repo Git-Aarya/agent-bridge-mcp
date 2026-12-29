@@ -18,6 +18,9 @@ process.env.BRIDGE_USAGE_DIR = path.join(tmp, "no-usage");
 const { BridgeStore } = await import("../store.mjs");
 const { collectCodexUsage, findCodexBinary, parseCodexLimits, readLimits, spanText } = await import("../usage.mjs");
 const { ACCESS, buildCommand, buildPrompt, looksOutOfUsage } = await import("../agent-cli.mjs");
+const { Activity, describeTool } = await import("../activity.mjs");
+const { cronOf, tick, wakeTimes } = await import("../overtime.mjs");
+const { projectOf } = await import("../project.mjs");
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -370,6 +373,11 @@ async function timeLimit() {
   assert.equal(store.getWorker(worker.id).status, "timed_out");
   assert.equal(store.getTask(task.id).status, "blocked");
 
+  // Two in one folder: what the writer changed isn't the reader's
+  const [writer, reader] = ["edit", "read"].map((access) => store.createWorker({ agentId: "codex", createdBy: "claude", workspace: path.join(dir, "both"), access }));
+  assert.deepEqual([store.sharedFolder(reader.id), store.sharedFolder(writer.id)], [true, false]);
+  for (const w of [writer, reader]) store.updateWorker(w.id, { status: "finished", ended_at: Date.now() });
+
   // A worker whose process is gone is noticed, and so is its task
   const next = store.delegateTask({ createdBy: "claude", to: "codex", title: "Lost", instructions: "x" });
   store.claimTask({ taskId: next.id, agentId: "codex" });
@@ -393,11 +401,173 @@ function commands() {
       if (access === "read") assert.match(line, /read-only|plan/);
     }
   }
-  fs.writeFileSync(outFile, 'a note first\n{"response":"Fine","status":"SUCCESS"}');
-  const gemini = buildCommand({ agentId: "gemini", prompt: "p", workspace: "/w", access: "read", minutes: 1, outFile, lastFile: "" });
-  assert.deepEqual(gemini.readAnswer(), { text: "Fine", failed: false });
+  const led = buildCommand({ agentId: "claude", prompt: "p", workspace: "/w", access: "edit", minutes: 1, lead: true }).args;
+  assert.ok(led.includes("mcp__agent_bridge") && !led.includes("--strict-mcp-config"), "Whoever leads may use the bridge");
   assert.match(buildCommand({ agentId: "gemini", prompt: "p".repeat(40_000), access: "read" }).error, /too long/);
   assert.ok(looksOutOfUsage("You've hit your usage limit") && looksOutOfUsage("Error 429: RESOURCE_EXHAUSTED") && !looksOutOfUsage("3 tests failed"));
+}
+
+/** What each program really prints, shortened. */
+function activity() {
+  const feed = (agentId, lines) => {
+    const a = new Activity(agentId, "/w");
+    for (const l of lines) a.line(typeof l === "string" ? l : JSON.stringify(l));
+    return a;
+  };
+  const texts = (a) => a.steps.map((s) => s.text);
+  const step = (o) => ({ event: "step_update", step_update: o });
+
+  const codex = feed("codex", [
+    { type: "thread.started", thread_id: "x" },
+    { type: "item.started", item: { type: "command_execution", command: '"C:\\Windows\\powershell.exe" -Command \'npm test\'' } },
+    { type: "item.completed", item: { type: "command_execution", command: "npm test", exit_code: 0 } },
+    { type: "item.completed", item: { type: "file_change", changes: [{ path: "/w/src/a.js", kind: "update" }] } },
+    { type: "item.completed", item: { type: "agent_message", text: "All\ndone in [a.js](/C:/w/a.js:1)" } },
+    "not json",
+  ]);
+  assert.deepEqual(texts(codex), ["Runs npm test", "Edits src/a.js", "“All done in a.js”"]);
+  assert.deepEqual([codex.answer, codex.failed], ["All\ndone in [a.js](/C:/w/a.js:1)", false]);
+
+  const gemini = feed("gemini", [
+    step({ step_type: "tool", state: "ACTIVE", tool_name: "read_file", tool_info: { parameters: { Path: "/w/notes.txt" } } }),
+    step({ step_type: "tool", state: "DONE", tool_name: "read_file" }),
+    step({ step_type: "agent_response", state: "ACTIVE", text_delta: "Fi" }),
+    step({ step_type: "agent_response", state: "DONE", text_delta: "ne" }),
+    { event: "result", result: { status: "SUCCESS", response: "Fine\n" } },
+  ]);
+  assert.deepEqual([texts(gemini), gemini.answer], [["Reads notes.txt", "“Fine”"], "Fine"]);
+
+  const claude = feed("claude", [
+    { type: "system", subtype: "init" },
+    { type: "rate_limit_event" },
+    { type: "assistant", message: { content: [{ type: "text", text: "Looking" }, { type: "tool_use", name: "Grep", input: { pattern: "x y" } }] } },
+    { type: "result", is_error: true, result: "You've hit your usage limit" },
+  ]);
+  assert.deepEqual(texts(claude), ["“Looking”", "Looks for “x y”", "You've hit your usage limit"]);
+  assert.ok(claude.failed && looksOutOfUsage(claude.problem));
+  assert.equal(feed("gemini", ['{"response":"Old","status":"SUCCESS"}']).answer, "Old", "One object at the end still counts");
+  assert.equal(describeTool("Bash", { command: "bash -lc 'git status'" }), "Runs git status");
+}
+
+/** Every project has its own things, and goes on where it was. */
+async function projects() {
+  const b = bridge("projects");
+  const [one, two] = ["one", "two"].map((n) => path.join(b.dir, n));
+  for (const p of [one, path.join(one, "sub"), two]) fs.mkdirSync(p, { recursive: true });
+  execFileSync("git", ["-C", one, "init", "-q"]);
+  assert.equal(projectOf(path.join(one, "sub")).channel, projectOf(one).channel, "A subfolder belongs to its repository");
+  assert.notEqual(projectOf(one).channel, projectOf(two).channel);
+
+  const [claude, codex] = await Promise.all([b.join("claude"), b.join("codex")]);
+  await claude("bridge_session", { action: "start", goal: "First", workspace: one, policy: { only: "one" } });
+  await claude("shared_memory", { action: "set", namespace: "project", key: "brief", value: "Tests: npm test" });
+  await claude("delegate_task", { to: "codex", title: "Old task", instructions: "x" });
+  await codex("bridge_status");
+
+  const no = await claude("bridge_session", { action: "start", goal: "Second", workspace: two });
+  assert.ok(!no.ok && /at work on 'one'/.test(no.error), "Nobody's running session is ended unasked");
+  const listens = (await codex("bridge_session", { action: "start", goal: "Codex listening", workspace: two })).session;
+  assert.deepEqual([listens.joined, listens.goal], [true, "First"]);
+
+  const fresh = await claude("bridge_session", { action: "start", goal: "Second", workspace: two, take_over: true });
+  assert.deepEqual([fresh.session.project, fresh.shared_memory_keys, fresh.project_brief], ["two", undefined, undefined]);
+  assert.equal((await codex("list_tasks", {})).tasks.length, 0, "A new project starts empty");
+  await claude("shared_memory", { action: "set", key: "only-two", value: "2" });
+  await claude("bridge_session", { action: "stop" });
+
+  const back = await claude("bridge_session", { action: "start", goal: "Third", workspace: path.join(one, "sub") });
+  assert.deepEqual([back.project_brief, back.session.open_tasks_from_before], ["Tests: npm test", 1]);
+  const live = JSON.parse(fs.readFileSync(path.join(b.dir, "live-state.json"), "utf8"));
+  assert.deepEqual(live.memory.map((m) => m.key).sort(), ["brief", "previous_policy"], "The dashboard shows this project only, with its own old rules");
+  assert.deepEqual([live.tasks.length, live.workers.length, Object.keys(live.connections)], [1, 0, ["claude", "codex", "gemini"]]);
+
+  // Only whoever took part in this session is listed, also after leaving
+  const store = new BridgeStore(b.db);
+  await codex("bridge_status");
+  assert.deepEqual(store.sessionAgents().map((a) => a.agent_id).sort(), ["claude", "codex"]);
+  store.upsertSession({ sessionId: "gemini-idle", agentId: "gemini", pid: process.pid });
+  assert.equal(store.sessionAgents().length, 2, "Open but not used isn't listed");
+  store.markSessionOffline(store.listAgents().find((a) => a.agent_id === "codex").session_id);
+  assert.equal(store.sessionAgents().find((a) => a.agent_id === "codex").presence, "offline");
+  assert.match(store.sessionReport(), /Session: Third[\s\S]*Tools:[\s\S]*bridge_status: codex/);
+  store.close();
+}
+
+async function memory() {
+  const b = bridge("memory");
+  const [claude, codex] = await Promise.all([b.join("claude"), b.join("codex")]);
+  const set = async (who, args) => who("shared_memory", { key: "log", ...args });
+  assert.equal((await set(claude, { action: "set", value: "one" })).entry.version, 1);
+  assert.equal((await set(codex, { action: "append", value: "two needles" })).entry.version, 2);
+  const read = await set(claude, { action: "get" });
+  assert.deepEqual([read.entry.value, read.entry.version], ["one\ntwo needles", 2]);
+  assert.deepEqual(await set(claude, { action: "get", known_version: 2 }), { ok: true, unchanged: true, version: 2 }, "Not sent twice");
+  const late = await set(claude, { action: "set", value: "mine", known_version: 1 });
+  assert.ok(!late.ok && /codex changed it/.test(late.error), "Nobody overwrites unseen");
+  assert.match((await claude("shared_memory", { action: "search", value: "NEEDLES" })).entries[0].text, /two needles/);
+  const big = await set(claude, { action: "set", key: "big", value: "x".repeat(9000) });
+  assert.match(big.hint, /file/);
+  const part = await set(claude, { action: "get", key: "big" });
+  assert.deepEqual([part.entry.value.length, part.next_from, part.more_characters], [8000, 8000, 1000]);
+  assert.equal((await set(claude, { action: "get", key: "big", from: 8000 })).entry.value.length, 1000);
+  const listed = await claude("shared_memory", { action: "list" });
+  assert.ok(JSON.stringify(listed).length < 500, "A list doesn't send the texts");
+}
+
+async function overtime() {
+  const now = Date.now();
+  const limit = (left, inHours) => ({ label: `${inHours}h`, left_percent: left, resets_at: iso(inHours * HOUR) });
+  const inMin = (w) => Math.round((Date.parse(w.at) - now) / MIN);
+  assert.deepEqual(wakeTimes({ limits: [limit(40, 2), limit(60, 90)] }, now).map(inMin), [123, 140, 180, 240], "The next reset");
+  assert.equal(inMin(wakeTimes({ limits: [limit(1, 2), limit(2, 90)] }, now)[0]), 90 * 60 + 3, "Whatever is used up decides");
+  assert.match(cronOf(iso(0)), /^\d+ \d+ \d+ \d+ \*$/);
+
+  const b = bridge("overtime", { BRIDGE_NO_WATCH: "1" });
+  const claude = await b.join("claude");
+  const work = path.join(b.dir, "work");
+  fs.mkdirSync(work);
+  await claude("bridge_session", { action: "start", goal: "Long night", workspace: work });
+  assert.match((await claude("overtime", { action: "start" })).error, /plan/);
+  const on = await claude("overtime", { action: "start", hours: 10, access: "edit", plan: "1. finish" });
+  assert.ok(on.active && on.wake_ups.length >= 3 && /overtime\(action="status"\)/.test(on.wake_prompt));
+
+  const store = new BridgeStore(b.db);
+  const session = store.getBridgeSession();
+  const starts = [];
+  const start = (_, args) => (starts.push(args), { ok: true });
+  const left = { claude: 50, codex: 50 };
+  const limitsOf = (id) => ({ agent_id: id, stale: false, limits: [limit(left[id], 1)], lowest: limit(left[id], 1) });
+  const look = (minutes) => tick(store, { now: now + minutes * MIN, start, limitsOf });
+
+  // Waiting work goes to its agent once, with no more than was allowed
+  const t = store.delegateTask({ title: "T", instructions: "x", createdBy: "claude", to: "codex", channel: session.channel, metadata: { run: { access: "auto", model: "small" } } });
+  look(1);
+  assert.equal(starts.length, 0, "Somebody who listens gets the chance first");
+  left.codex = 1;
+  look(5);
+  assert.equal(starts.length, 0, "Not without a limit");
+  left.codex = 90;
+  look(6);
+  assert.deepEqual([starts[0].taskId, starts[0].access, starts[0].model], [t.id, "edit", "small"]);
+  store.updateTask({ taskId: t.id, agentId: "claude", status: "cancelled" });
+
+  // The leading agent is only started when it ran out, had time to wake up, and didn't
+  starts.length = 0;
+  look(200);
+  assert.equal(starts.length, 0, "It never ran out");
+  left.claude = 1;
+  look(201);
+  left.claude = 100;
+  store.setOvertime({ ...store.getBridgeSession().overtime, next_wake: new Date(now + 210 * MIN).toISOString() });
+  look(215);
+  assert.equal(starts.length, 0, "It has twenty minutes");
+  look(231);
+  assert.deepEqual([starts.length, starts[0].lead, starts[0].access], [1, true, "edit"]);
+  look(232);
+  assert.equal(starts.length, 1, "Once");
+  assert.equal(look(11 * 60), false, "The time is over");
+  assert.equal(store.getBridgeSession().overtime.active, false);
+  store.close();
 }
 
 function codexLimits() {
@@ -454,7 +624,7 @@ readline.createInterface({ input: process.stdin }).on("line", (l) => {
   assert.deepEqual([20_000, 5 * MIN, 2 * HOUR, 125 * MIN, 50 * HOUR].map(spanText), ["less than a minute", "5 min", "2 h", "2 h 5 min", "2 d 2 h"]);
 }
 
-const parts = { joining, limits, handingOver, shortAnswers, presence, workers, timeLimit, commands, codexLimits };
+const parts = { activity, projects, memory, overtime, joining, limits, handingOver, shortAnswers, presence, workers, timeLimit, commands, codexLimits };
 const wanted = process.argv.slice(2);
 const results = await Promise.allSettled(
   Object.entries(parts)
@@ -473,5 +643,5 @@ await Promise.allSettled(clients.map((c) => c.close()));
 await pause(300);
 fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 const failed = results.filter((r) => r.status === "rejected").length;
-console.log(failed ? `FAIL: ${failed} parts` : "PASS: Joining, limits, handover, presence, short answers and workers");
+console.log(failed ? `FAIL: ${failed} parts` : "PASS: Projects, memory, live steps, overtime, joining, limits, handover, presence, short answers and workers");
 process.exit(failed ? 1 : 0);
